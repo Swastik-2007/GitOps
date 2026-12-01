@@ -1,6 +1,6 @@
 # GitOps Self-Healing Cluster Assistant
 
-**Autonomous Kubernetes `OOMKilled` Incident Triage, Multimodal Grafana Diagnosis, and Declarative GitOps Remediation powered by the Gemini Interactions API.**
+**Autonomous Kubernetes Incident Triage, Multimodal Grafana Diagnosis, Policy-Guarded GitOps PR Remediation, and Post-Merge Rollback powered by the Gemini Interactions API.**
 
 ![Python](https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-SSE_Streaming-009688?logo=fastapi&logoColor=white)
@@ -12,12 +12,12 @@
 
 ## Overview
 
-When a production Kubernetes pod hits an `OOMKilled` (exit code `137`) crash loop, on-call SREs waste critical minutes correlating Alertmanager pages, Grafana memory graphs, pod logs, and deployment manifests—or worse, hot-patching live pods with `kubectl edit` and introducing configuration drift.
+When a production Kubernetes workload hits `OOMKilled` (exit code `137`), `CrashLoopBackOff`, or sustained CPU/5xx saturation, on-call SREs spend critical minutes correlating Alertmanager alerts, Grafana graphs, pod logs, ArgoCD state, and recent Git commits—or risk configuration drift by hot-patching pods with `kubectl edit`.
 
-**GitOps Self-Healing Cluster Assistant** closes the loop declaratively:
-1. **Ingests** Prometheus/Alertmanager webhooks and captures Grafana pod memory snapshots.
-2. **Diagnoses** root cause using **tiered Gemini models**—combining fast P1 triage with multimodal vision analysis of memory sawtooth patterns and parallel Kubernetes/Git tool calls.
-3. **Remediates** by generating a unified YAML diff (`difflib`), opening a real **GitHub Pull Request** against the deployment manifest, and waiting for **one-click human approval** before merging to `main` for ArgoCD reconciliation.
+**GitOps Self-Healing Cluster Assistant** closes the incident loop declaratively:
+1. **Ingests & Deduplicates** Prometheus Alertmanager v4 webhooks (`/api/v1/webhooks/alertmanager`) or custom alerts (`/api/v1/alerts`), persisting incident history in SQLite and suppressing duplicate repeat alerts while an active PR is open.
+2. **Diagnoses** root cause with **tiered Gemini models**—fast triage (`gemini-3.5-flash-lite`) followed by multimodal vision + parallel read-only K8s/Git/ArgoCD tool calls (`gemini-4-hydrogen`) with a 503 circuit-breaker fallback.
+3. **Validates & Remediates** through a **Kubernetes Policy & Security Engine** (`agent/policy.py`), builds a unified YAML diff (`difflib`), opens a GitHub Pull Request (`gitops-fix/...`), verifies post-merge rollout health, and supports **one-click rollback PRs** (`gitops-rollback/...`) plus **Slack/Discord** notifications.
 
 ![GitOps Self-Healing Cluster Assistant Dashboard](docs/dashboard.png)
 
@@ -26,37 +26,62 @@ When a production Kubernetes pod hits an `OOMKilled` (exit code `137`) crash loo
 ## System Architecture
 
 ```text
-┌─────────────────────────┐       ┌──────────────────────────────────────────────────────┐
-│  Prometheus / Alert     │       │         FastAPI Orchestrator (agent/main.py)         │
-│  Webhook (PodOOMKilled) ├──────►│                                                      │
-└─────────────────────────┘       │  1. Triage (gemini-3.5-flash-lite) ──► P1 Severity   │
-                                  │  2. Vision (gemini-4-hydrogen)     ──► Sawtooth PNG  │
-┌─────────────────────────┐       │  3. Parallel Tool Batching:                          │
-│  Grafana Memory Panel   ├──────►│     • get_pod_events()                               │
-│  (PNG / Sawtooth Mock)  │       │     • get_pod_logs()                                 │
-└─────────────────────────┘       │     • get_deployment_manifest()                      │
-                                  │     • get_recent_git_commits()                       │
-                                  └─────────────────────────┬────────────────────────────┘
-                                                            │ SSE Live Stream
-                    ┌───────────────────────────────────────┴────────────────────────────┐
-                    ▼                                                                    ▼
-┌───────────────────────────────────────┐                        ┌───────────────────────────────┐
-│   React + Vite SRE Command Dashboard  │                        │      GitHub REST API        │
-│  • Live Agent Thought & Tool Stream   │   Approve & Merge PR   │  • Branch: gitops-fix/inc-... │
-│  • Unified YAML Diff (+128Mi/+256Mi)  ├───────────────────────►│  • Patch deployment.yaml      │
-│  • Risk & Confidence Scoring          │                        │  • Merge to main ──► ArgoCD   │
-└───────────────────────────────────────┘                        └───────────────────────────────┘
+┌───────────────────────────┐     ┌───────────────────────────────────────────────────────────┐
+│ Prometheus / Alertmanager │     │          FastAPI Orchestrator (agent/main.py)             │
+│ Webhook (v4 / Custom)     ├────►│                                                           │
+└───────────────────────────┘     │  0. SQLite Dedup & Auth (store.py, security.py)           │
+                                  │  1. Triage (gemini-3.5-flash-lite) ──► Priority / Ignore  │
+┌───────────────────────────┐     │  2. Vision (gemini-4-hydrogen)     ──► Scenario PNG       │
+│ Grafana Telemetry Panel   ├────►│  3. Parallel Read-Only Tools (tools.py):                  │
+│ (OOM / CrashLoop / 5xx)   │     │     • get_pod_logs()         • get_pod_events()           │
+└───────────────────────────┘     │     • get_recent_git_commits • get_git_commit_diff()      │
+                                  │     • get_deployment_manifest• get_argocd_status()        │
+                                  │  4. Policy Guardrails (policy.py) ──► Block Unsafe YAML   │
+                                  └─────────────────────────────┬─────────────────────────────┘
+                                                                │ SSE + Slack/Discord
+                    ┌───────────────────────────────────────────┴──────────────────────────────┐
+                    ▼                                                                          ▼
+┌──────────────────────────────────────────┐                         ┌─────────────────────────────────┐
+│    React + Vite SRE Command Dashboard    │                         │        GitHub REST API          │
+│  • Scenario Simulator & Incident History │   Approve / Rollback    │  • PR: gitops-fix/inc-...       │
+│  • Policy Badges & Unified YAML Diff     ├────────────────────────►│  • Post-Merge Verify (healthy/  │
+│  • Interactive Gemini SRE Follow-Up Chat │                         │    regressed) & Rollback PR     │
+└──────────────────────────────────────────┘                         └─────────────────────────────────┘
 ```
 
 ---
 
-## Key Engineering Highlights
+## Key Capabilities
 
-* **Multimodal Grafana Vision Diagnosis:** Evaluates actual Grafana memory time-series PNGs alongside container logs to distinguish runaway memory leaks from tight cgroup ceilings (`128Mi` sawtooth OOM pattern).
-* **Tiered Multi-Model Routing & Fail-Fast Circuit Breaker:** Routes high-speed severity triage to `gemini-3.5-flash-lite` and deep multimodal reasoning to `gemini-4-hydrogen`. Configured with zero-retry fail-fast HTTP options (`HttpRetryOptions(attempts=1)`) and a 5-minute sticky fallback cooldown so upstream `503` demand spikes fail over seamlessly without stalling incident response.
-* **Parallel Diagnostic Tool Batching:** Instructs the model to batch read-only Kubernetes and Git inspection calls in a single turn, cutting end-to-end remediation round-trips.
-* **Declarative GitOps Guardrails & Security Policy Engine:** Never mutates live cluster state directly. Evaluates every AI-generated patch against security & blast-radius policies (`privileged`, `hostNetwork`, `hostPath`, `runAsUser=0`, sensitive kinds, YAML alias bombs, `4x` memory ceiling) before opening a GitHub PR (`gitops-fix/inc-...`), and supports post-merge rollout verification with one-click rollback PRs (`gitops-rollback/...`).
-* **Production Readiness & Operations:** Includes a native Prometheus Alertmanager v4 webhook adapter (`/api/v1/webhooks/alertmanager`), SQLite incident persistence + repeat-alert deduplication, multi-failure simulation (`OOMKilled`, `CrashLoopBackOff`, `HighErrorRate5xx`), interactive SRE follow-up chat (`/chat`), and SSRF-safe Slack/Discord notifications.
+### Core Intelligence & Multi-Failure Handling
+* **Multimodal Grafana Vision Diagnosis:** Evaluates live Grafana PNGs or scenario-specific synthetic charts (`OOMKilled` sawtooth, `CrashLoopBackOff` restart burst, `HighErrorRate5xx` CPU saturation) alongside logs and events.
+* **Tiered Multi-Model Routing & 503 Circuit Breaker:** Routes triage to `gemini-3.5-flash-lite` and deep RCA + structured JSON remediation to `gemini-4-hydrogen`, with fail-fast HTTP retries (`attempts=1`) and a 5-minute sticky fallback cooldown.
+* **Interactive SRE Follow-Up Chat:** Ask incident-scoped follow-up questions (`/api/v1/incidents/{id}/chat`) chained via `previous_interaction_id`.
+
+### Security Guardrails & Reliability
+* **Kubernetes Policy Guardrails (`agent/policy.py`):** Blocks path traversal / URL-encoded paths, YAML Billion-Laughs alias bombs (`> 10` aliases), multi-doc YAML smuggling, sensitive kinds (`Secret`, `ClusterRole`, `RoleBinding`, webhooks), `privileged: true`, `allowPrivilegeEscalation: true`, `runAsUser: 0`, dangerous capabilities (`SYS_ADMIN`, `ALL`, etc.), `hostNetwork`/`hostPID`/`hostIPC`, `hostPath` volumes, `replicas` outside `[1, 20]`, and `> 4x` / `> 2048Mi` memory jumps.
+* **Tool & API Hardening:** Restricts `get_deployment_manifest` and `get_git_commit_diff` strictly to `k8s/` YAML files, blocks `kubectl`/`git` CLI flag injection, validates PNG magic bytes, prevents cross-repo PR merge SSRF, enforces optional `AGENT_API_KEY` and `ALERTMANAGER_WEBHOOK_SECRET`, and redacts secrets in logs, SSE, chat, and notifications.
+* **SQLite Persistence & Post-Merge Lifecycle (`agent/store.py`):** Persists incidents with bounded retention (`MAX_STORED_INCIDENTS=1000`), deduplicates repeat alerts while a PR is open, verifies rollout health after merge, and enforces replay/duplicate-merge lockouts.
+* **SSRF-Safe Slack & Discord Alerts (`agent/notifications.py`):** Enforces HTTPS + official Slack/Discord webhook domain/path allowlists and neutralizes `@everyone`/`@here`/`<!channel>` mention spam.
+
+---
+
+## API Reference
+
+| Method & Path | Purpose | Auth (when configured) |
+| :--- | :--- | :--- |
+| `GET /health` | Service liveness check | Public |
+| `GET /api/v1/stream` | Live Server-Sent Events (SSE) stream for dashboard | Public |
+| `POST /api/v1/alerts` | Ingest custom `AlertPayload` & run 4-step pipeline | `AGENT_API_KEY` |
+| `POST /api/v1/webhooks/alertmanager` | Ingest native Prometheus Alertmanager v4 webhooks | `ALERTMANAGER_WEBHOOK_SECRET` |
+| `POST /api/v1/simulate?scenario=...` | Trigger synthetic `oom`, `crashloop`, or `high_5xx` crash | `AGENT_API_KEY` |
+| `POST /api/v1/simulate-oom` | Legacy alias for `scenario=oom` | `AGENT_API_KEY` |
+| `GET /api/v1/incidents` | List persisted incidents from SQLite | `AGENT_API_KEY` |
+| `GET /api/v1/incidents/{id}` | Get single incident details | `AGENT_API_KEY` |
+| `POST /api/v1/incidents/{id}/approve` | Merge GitOps PR & run post-merge verification | `AGENT_API_KEY` |
+| `POST /api/v1/incidents/{id}/verify` | Re-run rollout verification on demand | `AGENT_API_KEY` |
+| `POST /api/v1/incidents/{id}/rollback` | Open one-click rollback PR to `rollback_commit_sha` | `AGENT_API_KEY` |
+| `POST /api/v1/incidents/{id}/chat` | Ask follow-up SRE question about an incident | `AGENT_API_KEY` |
 
 ---
 
@@ -64,73 +89,68 @@ When a production Kubernetes pod hits an `OOMKilled` (exit code `137`) crash loo
 
 ```text
 ├── agent/
-│   ├── main.py             # FastAPI server, REST/webhook endpoints, SSE bus & auth
-│   ├── orchestrator.py     # Multi-model Gemini Interactions loop, 503 circuit breaker & Q&A
+│   ├── main.py             # FastAPI server, webhooks, SSE bus & auth guards
+│   ├── orchestrator.py     # Multi-model Gemini Interactions loop & follow-up Q&A
 │   ├── policy.py           # K8s security context, blast-radius & YAML-bomb guardrails
 │   ├── store.py            # Thread-safe SQLite incident persistence & deduplication
-│   ├── tools.py            # Read-only K8s pod/log/ArgoCD/Git inspection & verification
+│   ├── tools.py            # Read-only K8s/ArgoCD/Git inspection & rollout verification
 │   ├── vision.py           # Grafana snapshot fetcher & scenario PNG generator
-│   ├── gitops.py           # GitHub PR creation, merge, and one-click rollback client
+│   ├── gitops.py           # GitHub PR creation, merge & one-click rollback client
 │   ├── notifications.py    # SSRF-safe Slack & Discord webhook dispatcher
 │   ├── security.py         # Shared secret/token redaction helpers
+│   ├── schemas.py          # Pydantic v2 models & strict K8s identifier validators
 │   ├── demo_client.py      # Deterministic zero-key local Gemini simulator
-│   └── config.py           # Environment & model routing settings
+│   └── config.py           # Safe environment settings loader
+├── apps/checkout-service/  # Sample FastAPI target service with /health, /metrics, /trigger-oom
 ├── dashboard/              # React + Vite dark-mode SRE command center
 ├── k8s/
-│   ├── apps/checkout-service/  # Target Kubernetes Deployment (128Mi OOM baseline)
+│   ├── apps/checkout-service/  # Target Deployment & Service manifests
 │   ├── argocd/                 # ArgoCD Application manifest (auto-sync + self-heal)
 │   └── monitoring/             # PrometheusRule & Alertmanager webhook config
 ├── scripts/
 │   ├── setup_local_k8s.sh  # macOS/Linux kind cluster bootstrap script
 │   └── setup_local_k8s.ps1 # Windows PowerShell kind cluster bootstrap script
-└── tests/                  # Automated pipeline, P0-P3 functional & security tests
+└── tests/                  # Automated pipeline & P0-P3 functional/security test suites
 ```
 
 ---
 
-## Quickstart
+## Quickstart (Zero-Key Local Demo & Live Cluster)
 
 ### 1. Prerequisites
-* Python **3.11+**
-* Node.js **18+**
-* *(Optional)* A [Google AI Studio API Key](https://aistudio.google.com/) — if omitted, the backend automatically uses `DemoGenAIClient` for zero-key local simulation
-* *(Optional)* A fine-grained GitHub Personal Access Token with **Contents** and **Pull requests** (`Read and write`) permissions for live PR creation
+* **Python 3.11+**
+* **Node.js 18+**
+* *(Optional)* **Google AI Studio API Key** — if omitted, `DemoGenAIClient` automatically simulates realistic multi-turn Gemini triage, vision, tool calls, and chat locally.
+* *(Optional)* **GitHub PAT** (`Contents` + `Pull requests` read/write) for live PR creation when `DRY_RUN=false`.
+* *(Optional)* **Docker + `kind` + `kubectl`** for live local cluster testing (`K8S_MOCK_MODE=false`).
 
-### 2. Configure Environment
+### 2. Clone & Configure
 ```bash
 git clone https://github.com/Swastik-2007/GitOps.git
 cd GitOps
 cp .env.example .env
 ```
 
-Edit `.env` only if using live Gemini/GitHub/Slack/Discord integrations (works out of the box in `DRY_RUN=true` + `K8S_MOCK_MODE=true` even with defaults):
+All defaults in `.env.example` work out of the box (`DRY_RUN=true`, `K8S_MOCK_MODE=true`). Add real keys in `.env` whenever you want live integrations:
 ```env
 GEMINI_API_KEY=your_gemini_api_key_here
-TRIAGE_MODEL=gemini-3.5-flash-lite
-REASONING_MODEL=gemini-4-hydrogen
-FALLBACK_MODEL=gemini-3.5-flash-lite
-
-# GitOps PR Integration (set DRY_RUN=false for live GitHub PRs)
 GITHUB_TOKEN=github_pat_your_token_here
 GITHUB_REPO=Swastik-2007/GitOps
-GITHUB_BASE_BRANCH=main
 DRY_RUN=true
-
-# Local Cluster Mode (true = built-in telemetry simulator, false = live kind/kubectl)
 K8S_MOCK_MODE=true
 
-# Optional Security & Notifications
+# Optional security & team notifications
 ALERTMANAGER_WEBHOOK_SECRET=
 AGENT_API_KEY=
 SLACK_WEBHOOK_URL=
 DISCORD_WEBHOOK_URL=
 ```
 
-### 3. Start the Backend & Dashboard
+### 3. Run Backend & Dashboard
 **Terminal 1 — FastAPI Agent:**
 ```bash
 python3 -m venv .venv
-# Windows: .venv\Scripts\activate | macOS/Linux: source .venv/bin/activate
+source .venv/bin/activate   # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
 uvicorn agent.main:app --reload --port 8000
 ```
@@ -142,9 +162,19 @@ npm install
 npm run dev
 ```
 
-Open **`http://localhost:5173`**, pick a scenario (`OOMKilled`, `CrashLoopBackOff`, or `5xx / CPU Spike`), and click **Simulate Crash**.
+Open **`http://localhost:5173`**, choose a scenario (`OOMKilled`, `CrashLoopBackOff`, or `5xx / CPU Spike`), and click **Simulate Crash**.
 
-### 4. Run Automated Tests
+### 4. Bootstrap Local `kind` Cluster *(Optional)*
+```bash
+# macOS / Linux
+./scripts/setup_local_k8s.sh
+
+# Windows PowerShell
+.\scripts\setup_local_k8s.ps1
+```
+
+### 5. Run Tests & Frontend Build
 ```bash
 python -m pytest -v tests/
+cd dashboard && npm run build
 ```
