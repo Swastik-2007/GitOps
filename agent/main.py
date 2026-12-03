@@ -56,10 +56,18 @@ def get_orchestrator() -> GitOpsOrchestrator:
 
 
 def _run_pipeline_task(alert: AlertPayload) -> None:
-    """Execute orchestrator pipeline and store result."""
-    orchestrator = get_orchestrator()
-    result = orchestrator.run(alert)
-    _incidents.insert(0, result)
+    """Execute orchestrator pipeline and store result, emitting pipeline_error on failure."""
+    try:
+        orchestrator = get_orchestrator()
+        result = orchestrator.run(alert)
+        _incidents.insert(0, result)
+    except Exception as exc:
+        logger.exception("Pipeline execution failed for %s", alert.incident_id)
+        event_bus.publish_sync(
+            "pipeline_error",
+            alert.incident_id,
+            {"error": str(exc)},
+        )
 
 
 @app.get("/health")

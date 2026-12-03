@@ -21,6 +21,7 @@ class Settings:
     k8s_mock_mode: bool
     triage_model: str = "gemini-3.5-flash-lite"
     reasoning_model: str = "gemini-4-hydrogen"
+    fallback_model: str = "gemini-3.5-flash-lite"
 
 
 def get_settings() -> Settings:
@@ -34,4 +35,7 @@ def get_settings() -> Settings:
         grafana_api_key=os.getenv("GRAFANA_API_KEY", ""),
         dry_run=os.getenv("DRY_RUN", "true").lower() == "true",
         k8s_mock_mode=os.getenv("K8S_MOCK_MODE", "true").lower() == "true",
+        triage_model=os.getenv("TRIAGE_MODEL", "gemini-3.5-flash-lite"),
+        reasoning_model=os.getenv("REASONING_MODEL", "gemini-4-hydrogen"),
+        fallback_model=os.getenv("FALLBACK_MODEL", "gemini-3.5-flash-lite"),
     )

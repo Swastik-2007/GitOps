@@ -305,3 +305,96 @@ def test_sse_event_bus_and_simulate_approve_endpoints():
         assert approve_data["merged"] is True
         assert approve_data["incident_id"] == incident_id
 
+
+def test_503_fallback_and_unified_diff_and_pipeline_error():
+    """Verify sticky 503 fallback, 5m cooldown, parallel tool batching, unified_diff, and pipeline_error SSE."""
+    import asyncio
+    from agent.events import event_bus
+    from agent.main import _run_pipeline_task
+    from agent.orchestrator import _compute_unified_diff
+    from agent.schemas import AlertPayload
+
+    GitOpsOrchestrator.reset_cooldown()
+
+    # 1. Unified diff check
+    before = "resources:\n  limits:\n    memory: 128Mi\n"
+    after = "resources:\n  limits:\n    memory: 512Mi\n"
+    udiff = _compute_unified_diff(before, after, "k8s/apps/checkout-service/deployment.yaml")
+    assert "-    memory: 128Mi" in udiff
+    assert "+    memory: 512Mi" in udiff
+
+    # 2. Sticky 503 fallback + parallel tool batching + 5-minute cooldown check
+    class FlakyInteractions(FakeInteractionsResource):
+        def __init__(self) -> None:
+            super().__init__()
+            self.hydrogen_attempts = 0
+            self.tool_result_batches: list[int] = []
+
+        def create(self, **kwargs):
+            model = kwargs.get("model")
+            prev_id = kwargs.get("previous_interaction_id")
+            if model == "gemini-4-hydrogen":
+                self.hydrogen_attempts += 1
+                raise RuntimeError("503 SERVICE_UNAVAILABLE: high demand")
+
+            if model == "gemini-3.5-flash-lite":
+                if "response_format" in kwargs and "RemediationPlan" in str(kwargs["response_format"]):
+                    kwargs_copy = dict(kwargs, model="gemini-4-hydrogen", previous_interaction_id="int-investigate-002")
+                    return super().create(**kwargs_copy)
+                if "response_format" not in kwargs and prev_id is None:
+                    # Initial investigation turn on fallback model requests 3 tools in parallel
+                    kwargs_copy = dict(kwargs, model="gemini-4-hydrogen")
+                    return super().create(**kwargs_copy)
+                if "response_format" not in kwargs and prev_id is not None:
+                    # Record that all 3 tool results arrived in a single parallel batch
+                    self.tool_result_batches.append(len(kwargs.get("input", [])))
+                    return SimpleNamespace(
+                        id="int-fallback-002",
+                        status="completed",
+                        output_text="Fallback investigation complete.",
+                        steps=[],
+                    )
+            return super().create(**kwargs)
+
+    flaky_interactions = FlakyInteractions()
+    flaky_client = SimpleNamespace(interactions=flaky_interactions)
+    alert = AlertPayload(
+        incident_id="INC-503-TEST",
+        namespace="production",
+        pod_name="checkout-service-abc",
+        deployment="checkout-service",
+        alert_name="PodOOMKilled",
+        severity="critical",
+        timestamp="2026-12-03T18:00:00Z",
+    )
+    result = GitOpsOrchestrator(client=flaky_client).run(alert)
+    assert result.telemetry["reasoning_model"] == "gemini-3.5-flash-lite"
+    assert result.remediation is not None
+    # Sticky fallback: gemini-4-hydrogen attempted only ONCE for the entire incident
+    assert flaky_interactions.hydrogen_attempts == 1
+    # Parallel tool execution: all 3 tool results sent back in a single batch
+    assert flaky_interactions.tool_result_batches == [3]
+    assert GitOpsOrchestrator.is_in_cooldown() is True
+
+    # Incident 2 during 5-minute cooldown: 0 attempts to gemini-4-hydrogen
+    flaky_interactions.hydrogen_attempts = 0
+    result2 = GitOpsOrchestrator(client=flaky_client).run(alert)
+    assert result2.telemetry["reasoning_model"] == "gemini-3.5-flash-lite"
+    assert flaky_interactions.hydrogen_attempts == 0
+
+    GitOpsOrchestrator.reset_cooldown()
+
+    # 3. pipeline_error SSE check
+    async def _check_error_sse():
+        q = event_bus.subscribe()
+        with patch("agent.main.get_orchestrator", side_effect=RuntimeError("Simulated API failure")):
+            _run_pipeline_task(alert)
+        msg = await asyncio.wait_for(q.get(), timeout=1.0)
+        event_bus.unsubscribe(q)
+        parsed = json.loads(msg)
+        assert parsed["type"] == "pipeline_error"
+        assert "Simulated API failure" in parsed["data"]["error"]
+
+    asyncio.run(_check_error_sse())
+
+

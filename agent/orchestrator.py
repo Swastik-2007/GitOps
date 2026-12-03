@@ -1,6 +1,7 @@
 """4-step Gemini Interactions API orchestrator for GitOps self-healing."""
 
 import base64
+import difflib
 import json
 import logging
 import time
@@ -8,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from google import genai
+from google.genai import types
 
 from agent.config import get_settings
 from agent.events import event_bus
@@ -115,12 +117,80 @@ def _read_before_yaml(target_file: str) -> str:
     return ""
 
 
+def _compute_unified_diff(before_yaml: str, after_yaml: str, target_file: str) -> str:
+    """Compute a unified diff highlighting only changed lines with 3 context lines."""
+    diff_lines = difflib.unified_diff(
+        before_yaml.splitlines(),
+        after_yaml.splitlines(),
+        fromfile=f"a/{target_file}",
+        tofile=f"b/{target_file}",
+        n=3,
+        lineterm="",
+    )
+    return "\n".join(diff_lines)
+
+
+def _is_503_error(exc: Exception) -> bool:
+    """Detect HTTP 503 / service_unavailable / high-demand errors from Gemini API."""
+    status_code = getattr(exc, "code", None) or getattr(exc, "status_code", None)
+    if status_code == 503:
+        return True
+    msg = str(exc).lower()
+    return "503" in msg or "service_unavailable" in msg or "high demand" in msg or "unavailable" in msg
+
+
 class GitOpsOrchestrator:
     """Runs the 4-step triage -> investigate -> remediate -> GitOps PR workflow."""
 
+    COOLDOWN_SECONDS: float = 300.0
+    _fallback_cooldown_until: float = 0.0
+
+    @classmethod
+    def reset_cooldown(cls) -> None:
+        """Reset the 5-minute 503 fallback circuit breaker (useful in tests)."""
+        cls._fallback_cooldown_until = 0.0
+
+    @classmethod
+    def is_in_cooldown(cls) -> bool:
+        """Return True if reasoning_model is currently in 5-minute 503 cooldown."""
+        return time.monotonic() < cls._fallback_cooldown_until
+
     def __init__(self, client: Any = None) -> None:
         self.settings = get_settings()
-        self.client = client or genai.Client(api_key=self.settings.gemini_api_key)
+        self.client = client or genai.Client(
+            api_key=self.settings.gemini_api_key,
+            http_options=types.HttpOptions(
+                retry_options=types.HttpRetryOptions(attempts=1),
+                timeout=15_000,
+            ),
+        )
+
+    def _create_with_fallback(
+        self, model: str, fallback_model: str, **kwargs: Any
+    ) -> tuple[Any, str]:
+        """Call interactions.create with 0 retries on 503, activating 5m sticky fallback."""
+        effective_model = fallback_model if (model == self.settings.reasoning_model and self.is_in_cooldown()) else model
+        call_kwargs = dict(kwargs)
+        if "lite" in effective_model:
+            call_kwargs.pop("generation_config", None)
+
+        try:
+            return self.client.interactions.create(model=effective_model, **call_kwargs), effective_model
+        except Exception as exc:
+            if effective_model != fallback_model and _is_503_error(exc):
+                logger.warning(
+                    "Model %s returned 503/unavailable (%s); activating %ss cooldown and falling back to %s",
+                    effective_model,
+                    exc,
+                    int(self.COOLDOWN_SECONDS),
+                    fallback_model,
+                )
+                GitOpsOrchestrator._fallback_cooldown_until = time.monotonic() + self.COOLDOWN_SECONDS
+                fallback_kwargs = dict(kwargs)
+                if "lite" in fallback_model:
+                    fallback_kwargs.pop("generation_config", None)
+                return self.client.interactions.create(model=fallback_model, **fallback_kwargs), fallback_model
+            raise
 
     def run(self, alert: AlertPayload) -> PipelineResult:
         """Execute the full 4-step self-healing pipeline for an incoming alert."""
@@ -212,13 +282,18 @@ class GitOpsOrchestrator:
             f"You are a Principal SRE investigating incident {alert.incident_id}.\n"
             f"Namespace: {alert.namespace}, Deployment: {alert.deployment}, Pod: {alert.pod_name}, "
             f"Alert: {alert.alert_name} ({alert.severity}) at {alert.timestamp}.\n"
-            f"Analyze the attached Grafana memory/CPU snapshot for sawtooth memory-leak or OOM patterns, "
-            f"and use your read-only tools to inspect pod logs, pod events, recent git commits, and the "
-            f"current deployment manifest before summarizing the root cause."
+            f"Analyze the attached Grafana memory/CPU snapshot for sawtooth memory-leak or OOM patterns.\n"
+            f"IMPORTANT: To minimize latency, request ALL needed read-only diagnostic tools "
+            f"(get_pod_events, get_pod_logs, get_deployment_manifest, get_recent_git_commits) together "
+            f"in a SINGLE parallel turn rather than sequentially."
         )
 
-        interaction = self.client.interactions.create(
-            model=self.settings.reasoning_model,
+        active_reasoning_model = (
+            self.settings.fallback_model if self.is_in_cooldown() else self.settings.reasoning_model
+        )
+        interaction, active_reasoning_model = self._create_with_fallback(
+            model=active_reasoning_model,
+            fallback_model=self.settings.fallback_model,
             input=[
                 {"type": "text", "text": investigate_prompt},
                 {"type": "image", "data": grafana_b64, "mime_type": "image/png"},
@@ -226,6 +301,7 @@ class GitOpsOrchestrator:
             tools=INVESTIGATION_TOOLS,
             generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
         )
+        telemetry["reasoning_model"] = active_reasoning_model
 
         thinking_summaries: list[str] = []
         for thought in _extract_thought_summaries(interaction):
@@ -233,7 +309,7 @@ class GitOpsOrchestrator:
             event_bus.publish_sync(
                 "thought_summary",
                 alert.incident_id,
-                {"model": self.settings.reasoning_model, "step": "investigate", "summary": thought},
+                {"model": active_reasoning_model, "step": "investigate", "summary": thought},
             )
 
         tool_calls: list[ToolCallRecord] = []
@@ -266,7 +342,7 @@ class GitOpsOrchestrator:
                     "tool_call",
                     alert.incident_id,
                     {
-                        "model": self.settings.reasoning_model,
+                        "model": active_reasoning_model,
                         "tool_name": call.name,
                         "arguments": args,
                         "result_preview": preview,
@@ -281,19 +357,21 @@ class GitOpsOrchestrator:
                     }
                 )
 
-            interaction = self.client.interactions.create(
-                model=self.settings.reasoning_model,
+            interaction, active_reasoning_model = self._create_with_fallback(
+                model=active_reasoning_model,
+                fallback_model=self.settings.fallback_model,
                 previous_interaction_id=interaction.id,
                 input=tool_results,
                 tools=INVESTIGATION_TOOLS,
                 generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
             )
+            telemetry["reasoning_model"] = active_reasoning_model
             for thought in _extract_thought_summaries(interaction):
                 thinking_summaries.append(thought)
                 event_bus.publish_sync(
                     "thought_summary",
                     alert.incident_id,
-                    {"model": self.settings.reasoning_model, "step": "investigate", "summary": thought},
+                    {"model": active_reasoning_model, "step": "investigate", "summary": thought},
                 )
 
         investigation_summary = interaction.output_text or ""
@@ -306,8 +384,9 @@ class GitOpsOrchestrator:
             "Based on your investigation and the current deployment manifest, produce a safe, "
             "GitOps-ready Kubernetes YAML remediation plan. Return strictly valid JSON matching the schema."
         )
-        remediate_interaction = self.client.interactions.create(
-            model=self.settings.reasoning_model,
+        remediate_interaction, active_reasoning_model = self._create_with_fallback(
+            model=active_reasoning_model,
+            fallback_model=self.settings.fallback_model,
             previous_interaction_id=interaction.id,
             input=remediate_prompt,
             generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
@@ -317,12 +396,13 @@ class GitOpsOrchestrator:
                 "schema": RemediationPlan.model_json_schema(),
             },
         )
+        telemetry["reasoning_model"] = active_reasoning_model
         for thought in _extract_thought_summaries(remediate_interaction):
             thinking_summaries.append(thought)
             event_bus.publish_sync(
                 "thought_summary",
                 alert.incident_id,
-                {"model": self.settings.reasoning_model, "step": "remediate", "summary": thought},
+                {"model": active_reasoning_model, "step": "remediate", "summary": thought},
             )
 
         remediation = RemediationPlan.model_validate_json(remediate_interaction.output_text)
@@ -330,14 +410,16 @@ class GitOpsOrchestrator:
         telemetry["latencies_ms"]["remediate"] = round((time.perf_counter() - t_step3) * 1000, 1)
 
         before_yaml = _read_before_yaml(remediation.target_file)
+        unified_diff = _compute_unified_diff(before_yaml, remediation.yaml_patch, remediation.target_file)
         event_bus.publish_sync(
             "remediation_ready",
             alert.incident_id,
             {
-                "model": self.settings.reasoning_model,
+                "model": active_reasoning_model,
                 "plan": remediation.model_dump(),
                 "before_yaml": before_yaml,
                 "after_yaml": remediation.yaml_patch,
+                "unified_diff": unified_diff,
             },
         )
 

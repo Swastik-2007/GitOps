@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
   Activity,
+  AlertTriangle,
   Brain,
   CheckCircle2,
   Cpu,
@@ -11,26 +12,23 @@ import {
 
 const API_BASE = 'http://localhost:8000'
 
-function computeLineDiff(beforeText, afterText) {
-  const beforeLines = (beforeText || '').split('\n')
-  const afterLines = (afterText || '').split('\n')
-  const beforeSet = new Set(beforeLines)
-  const afterSet = new Set(afterLines)
-
-  const lines = []
-  beforeLines.forEach((line) => {
-    if (!afterSet.has(line) && line.trim() !== '') {
-      lines.push({ kind: 'del', text: `- ${line}` })
-    }
-  })
-  afterLines.forEach((line) => {
-    if (!beforeSet.has(line) && line.trim() !== '') {
-      lines.push({ kind: 'add', text: `+ ${line}` })
-    } else {
-      lines.push({ kind: 'ctx', text: `  ${line}` })
-    }
-  })
-  return lines
+function parseUnifiedDiff(unifiedDiffText, fallbackBefore, fallbackAfter) {
+  if (unifiedDiffText && unifiedDiffText.trim() !== '') {
+    return unifiedDiffText.split('\n').map((line) => {
+      if (line.startsWith('+++') || line.startsWith('---') || line.startsWith('@@')) {
+        return { kind: 'hdr', text: line }
+      }
+      if (line.startsWith('+')) {
+        return { kind: 'add', text: line }
+      }
+      if (line.startsWith('-')) {
+        return { kind: 'del', text: line }
+      }
+      return { kind: 'ctx', text: line }
+    })
+  }
+  if (!fallbackAfter) return []
+  return fallbackAfter.split('\n').map((line) => ({ kind: 'ctx', text: `  ${line}` }))
 }
 
 export default function App() {
@@ -43,8 +41,9 @@ export default function App() {
   const [grafanaImg, setGrafanaImg] = useState(null)
   const [feed, setFeed] = useState([])
   const [remediation, setRemediation] = useState(null)
-  const [diffYaml, setDiffYaml] = useState({ before: '', after: '' })
+  const [diffYaml, setDiffYaml] = useState({ before: '', after: '', unified: '' })
   const [prInfo, setPrInfo] = useState(null)
+  const [errorMessage, setErrorMessage] = useState(null)
   const [isSimulating, setIsSimulating] = useState(false)
   const [isApproving, setIsApproving] = useState(false)
 
@@ -73,6 +72,7 @@ export default function App() {
             setLatencyMs(0)
             setRemediation(null)
             setPrInfo(null)
+            setErrorMessage(null)
             setFeed([
               {
                 id: `${Date.now()}-alert`,
@@ -139,11 +139,28 @@ export default function App() {
             break
 
           case 'remediation_ready':
+            if (msg.data.model) setActiveModel(msg.data.model)
             setRemediation(msg.data.plan)
             setDiffYaml({
               before: msg.data.before_yaml || '',
               after: msg.data.after_yaml || '',
+              unified: msg.data.unified_diff || '',
             })
+            break
+
+          case 'pipeline_error':
+            setIsSimulating(false)
+            setIsApproving(false)
+            setErrorMessage(msg.data.error || 'Pipeline execution failed.')
+            setFeed((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-error`,
+                kind: 'tool',
+                label: 'Pipeline Error',
+                text: msg.data.error || 'Unexpected error during Gemini orchestration',
+              },
+            ])
             break
 
           case 'pr_created':
@@ -178,11 +195,12 @@ export default function App() {
   }, [])
 
   const diffLines = useMemo(
-    () => computeLineDiff(diffYaml.before, diffYaml.after),
-    [diffYaml.before, diffYaml.after]
+    () => parseUnifiedDiff(diffYaml.unified, diffYaml.before, diffYaml.after),
+    [diffYaml.unified, diffYaml.before, diffYaml.after]
   )
 
   async function handleSimulateOom() {
+    setErrorMessage(null)
     setIsSimulating(true)
     try {
       await fetch(`${API_BASE}/api/v1/simulate-oom`, { method: 'POST' })
@@ -224,6 +242,14 @@ export default function App() {
       </header>
 
       <main className="split-grid">
+        {errorMessage && (
+          <div className="error-banner" style={{ gridColumn: '1 / -1' }}>
+            <AlertTriangle size={18} color="#f87171" />
+            <span>
+              <strong>Pipeline Error:</strong> {errorMessage}
+            </span>
+          </div>
+        )}
         {/* Left Panel: Cluster & Telemetry */}
         <section className="panel">
           <div className="panel-header">

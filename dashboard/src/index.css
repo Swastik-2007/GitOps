@@ -339,9 +339,27 @@ body {
   display: block;
 }
 
+.diff-line-hdr {
+  color: #38bdf8;
+  font-weight: 600;
+  display: block;
+}
+
 .diff-line-ctx {
   color: #94a3b8;
   display: block;
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 12px 14px;
+  border-radius: 8px;
+  background: rgba(239, 68, 68, 0.14);
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+  font-size: 0.84rem;
 }
 
 .pr-banner {
