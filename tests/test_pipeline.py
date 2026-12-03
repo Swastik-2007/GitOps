@@ -261,3 +261,47 @@ def test_checkout_service_health():
     resp = client.get("/health")
     assert resp.status_code == 200
     assert resp.json()["status"] == "healthy"
+
+
+def test_sse_event_bus_and_simulate_approve_endpoints():
+    """Verify SSE event_bus, /api/v1/simulate-oom, and /api/v1/incidents/{id}/approve."""
+    import asyncio
+    from agent.demo_client import DemoGenAIClient
+    from agent.events import event_bus
+
+    # 1. Verify EventBus pub/sub
+    async def _check_bus():
+        q = event_bus.subscribe()
+        await event_bus.publish("triage_complete", "INC-TEST-SSE", {"priority": "P1"})
+        msg = await asyncio.wait_for(q.get(), timeout=1.0)
+        event_bus.unsubscribe(q)
+        parsed = json.loads(msg)
+        assert parsed["type"] == "triage_complete"
+        assert parsed["incident_id"] == "INC-TEST-SSE"
+
+    asyncio.run(_check_bus())
+
+    # 2. Verify /api/v1/simulate-oom and /api/v1/incidents/{id}/approve
+    with patch("agent.main.get_orchestrator", return_value=GitOpsOrchestrator(client=DemoGenAIClient())):
+        client = TestClient(app)
+        sim_resp = client.post("/api/v1/simulate-oom")
+        assert sim_resp.status_code == 200
+        sim_data = sim_resp.json()
+        assert sim_data["status"] == "queued"
+        incident_id = sim_data["incident_id"]
+        assert incident_id.startswith("INC-OOM-")
+
+        # BackgroundTasks runs synchronously inside TestClient; verify incident recorded
+        inc_resp = client.get("/api/v1/incidents")
+        assert inc_resp.status_code == 200
+        incidents = inc_resp.json()
+        assert any(i["incident_id"] == incident_id for i in incidents)
+
+        # Approve & Merge PR
+        approve_resp = client.post(f"/api/v1/incidents/{incident_id}/approve")
+        assert approve_resp.status_code == 200
+        approve_data = approve_resp.json()
+        assert approve_data["success"] is True
+        assert approve_data["merged"] is True
+        assert approve_data["incident_id"] == incident_id
+

@@ -126,3 +126,60 @@ def create_gitops_pr(plan: RemediationPlan, incident_id: str, dry_run: bool | No
         "pr_url": pr_data.get("html_url"),
         "title": pr_data.get("title"),
     }
+
+
+def approve_and_merge_pr(
+    incident_id: str,
+    pr_branch: str | None,
+    pr_url: str | None,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Approve and merge a GitOps PR (simulated cleanly when DRY_RUN=true)."""
+    settings = get_settings()
+    is_dry_run = settings.dry_run if dry_run is None else dry_run
+
+    if is_dry_run or not settings.github_token or not pr_url or "dry-run" in pr_url:
+        return {
+            "success": True,
+            "dry_run": True,
+            "merged": True,
+            "incident_id": incident_id,
+            "branch": pr_branch,
+            "pr_url": pr_url,
+            "message": "Dry-run PR approved & merged; ArgoCD self-heal sync simulated.",
+        }
+
+    # Extract PR number from GitHub HTML URL (.../pull/<number>)
+    try:
+        pr_number = int(pr_url.rstrip("/").split("/")[-1])
+    except ValueError as exc:
+        return {"success": False, "merged": False, "error": f"Invalid PR URL '{pr_url}': {exc}"}
+
+    headers = {
+        "Authorization": f"Bearer {settings.github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    merge_url = f"https://api.github.com/repos/{settings.github_repo}/pulls/{pr_number}/merge"
+    with httpx.Client(timeout=15.0, headers=headers) as client:
+        resp = client.put(
+            merge_url,
+            json={
+                "commit_title": f"Merge GitOps auto-heal for {incident_id}",
+                "merge_method": "squash",
+            },
+        )
+        resp.raise_for_status()
+        merge_data = resp.json()
+
+    return {
+        "success": True,
+        "dry_run": False,
+        "merged": bool(merge_data.get("merged", True)),
+        "sha": merge_data.get("sha"),
+        "incident_id": incident_id,
+        "branch": pr_branch,
+        "pr_url": pr_url,
+        "message": merge_data.get("message", "Pull Request merged"),
+    }
+

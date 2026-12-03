@@ -1,0 +1,50 @@
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: checkout-service-oom-rules
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: checkout-service.rules
+      rules:
+        - alert: PodOOMKilled
+          expr: |
+            kube_pod_container_status_last_terminated_reason{reason="OOMKilled", namespace="production"} > 0
+          for: 15s
+          labels:
+            severity: critical
+            deployment: checkout-service
+          annotations:
+            summary: "Pod {{ $labels.pod }} in {{ $labels.namespace }} was OOMKilled (Exit Code 137)"
+        - alert: CrashLoopBackOff
+          expr: |
+            kube_pod_container_status_waiting_reason{reason="CrashLoopBackOff", namespace="production"} > 0
+          for: 30s
+          labels:
+            severity: critical
+            deployment: checkout-service
+          annotations:
+            summary: "Pod {{ $labels.pod }} in {{ $labels.namespace }} is in CrashLoopBackOff"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: alertmanager-gitops-webhook
+  namespace: monitoring
+stringData:
+  alertmanager.yaml: |
+    global:
+      resolve_timeout: 5m
+    route:
+      group_by: ['alertname', 'namespace']
+      group_wait: 5s
+      group_interval: 15s
+      repeat_interval: 1h
+      receiver: 'gitops-gemini-agent'
+    receivers:
+      - name: 'gitops-gemini-agent'
+        webhook_configs:
+          - url: 'http://host.docker.internal:8000/api/v1/alerts'
+            send_resolved: false

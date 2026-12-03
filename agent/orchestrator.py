@@ -4,11 +4,13 @@ import base64
 import json
 import logging
 import time
+from pathlib import Path
 from typing import Any
 
 from google import genai
 
 from agent.config import get_settings
+from agent.events import event_bus
 from agent.gitops import create_gitops_pr
 from agent.schemas import (
     AlertPayload,
@@ -21,6 +23,7 @@ from agent.tools import TOOL_REGISTRY
 from agent.vision import fetch_grafana_snapshot
 
 logger = logging.getLogger(__name__)
+REPO_ROOT = Path(__file__).resolve().parent.parent
 
 # Function declarations for Gemini Interactions API (Step 2)
 INVESTIGATION_TOOLS: list[dict[str, Any]] = [
@@ -103,10 +106,19 @@ def _extract_function_calls(interaction: Any) -> list[Any]:
     return [step for step in steps if getattr(step, "type", None) == "function_call"]
 
 
+def _read_before_yaml(target_file: str) -> str:
+    """Safely read existing manifest content for before/after diff display."""
+    clean_rel = target_file.lstrip("/").replace("\\", "/")
+    full_path = (REPO_ROOT / clean_rel).resolve()
+    if str(full_path).startswith(str(REPO_ROOT.resolve())) and full_path.exists():
+        return full_path.read_text(encoding="utf-8")
+    return ""
+
+
 class GitOpsOrchestrator:
     """Runs the 4-step triage -> investigate -> remediate -> GitOps PR workflow."""
 
-    def __init__(self, client: genai.Client | None = None) -> None:
+    def __init__(self, client: Any = None) -> None:
         self.settings = get_settings()
         self.client = client or genai.Client(api_key=self.settings.gemini_api_key)
 
@@ -119,6 +131,19 @@ class GitOpsOrchestrator:
             "interaction_ids": {},
             "latencies_ms": {},
         }
+
+        event_bus.publish_sync(
+            "alert_received",
+            alert.incident_id,
+            {
+                "namespace": alert.namespace,
+                "pod_name": alert.pod_name,
+                "deployment": alert.deployment,
+                "alert_name": alert.alert_name,
+                "severity": alert.severity,
+                "timestamp": alert.timestamp,
+            },
+        )
 
         # --- Step 1: Fast Triage (gemini-3.5-flash-lite) ---
         t_step1 = time.perf_counter()
@@ -137,8 +162,19 @@ class GitOpsOrchestrator:
             },
         )
         triage = TriageResult.model_validate_json(triage_interaction.output_text)
+        triage_ms = round((time.perf_counter() - t_step1) * 1000, 1)
         telemetry["interaction_ids"]["triage"] = getattr(triage_interaction, "id", None)
-        telemetry["latencies_ms"]["triage"] = round((time.perf_counter() - t_step1) * 1000, 1)
+        telemetry["latencies_ms"]["triage"] = triage_ms
+
+        event_bus.publish_sync(
+            "triage_complete",
+            alert.incident_id,
+            {
+                "model": self.settings.triage_model,
+                "latency_ms": triage_ms,
+                "verdict": triage.model_dump(),
+            },
+        )
 
         if not triage.should_escalate:
             telemetry["latencies_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 1)
@@ -162,6 +198,16 @@ class GitOpsOrchestrator:
             grafana_b64 = base64.b64encode(png_bytes).decode("utf-8")
         telemetry["grafana_source"] = grafana_source
 
+        event_bus.publish_sync(
+            "grafana_vision_loaded",
+            alert.incident_id,
+            {
+                "model": self.settings.reasoning_model,
+                "source": grafana_source,
+                "image_b64": grafana_b64,
+            },
+        )
+
         investigate_prompt = (
             f"You are a Principal SRE investigating incident {alert.incident_id}.\n"
             f"Namespace: {alert.namespace}, Deployment: {alert.deployment}, Pod: {alert.pod_name}, "
@@ -181,7 +227,15 @@ class GitOpsOrchestrator:
             generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
         )
 
-        thinking_summaries = _extract_thought_summaries(interaction)
+        thinking_summaries: list[str] = []
+        for thought in _extract_thought_summaries(interaction):
+            thinking_summaries.append(thought)
+            event_bus.publish_sync(
+                "thought_summary",
+                alert.incident_id,
+                {"model": self.settings.reasoning_model, "step": "investigate", "summary": thought},
+            )
+
         tool_calls: list[ToolCallRecord] = []
 
         # Stateful Function Calling loop using previous_interaction_id
@@ -200,12 +254,23 @@ class GitOpsOrchestrator:
                     result_obj = fn(**args)
 
                 result_str = json.dumps(result_obj)
+                preview = result_str[:240]
                 tool_calls.append(
                     ToolCallRecord(
                         tool_name=call.name,
                         arguments=args,
-                        result_preview=result_str[:240],
+                        result_preview=preview,
                     )
+                )
+                event_bus.publish_sync(
+                    "tool_call",
+                    alert.incident_id,
+                    {
+                        "model": self.settings.reasoning_model,
+                        "tool_name": call.name,
+                        "arguments": args,
+                        "result_preview": preview,
+                    },
                 )
                 tool_results.append(
                     {
@@ -223,7 +288,13 @@ class GitOpsOrchestrator:
                 tools=INVESTIGATION_TOOLS,
                 generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
             )
-            thinking_summaries.extend(_extract_thought_summaries(interaction))
+            for thought in _extract_thought_summaries(interaction):
+                thinking_summaries.append(thought)
+                event_bus.publish_sync(
+                    "thought_summary",
+                    alert.incident_id,
+                    {"model": self.settings.reasoning_model, "step": "investigate", "summary": thought},
+                )
 
         investigation_summary = interaction.output_text or ""
         telemetry["interaction_ids"]["investigate"] = getattr(interaction, "id", None)
@@ -246,10 +317,29 @@ class GitOpsOrchestrator:
                 "schema": RemediationPlan.model_json_schema(),
             },
         )
-        thinking_summaries.extend(_extract_thought_summaries(remediate_interaction))
+        for thought in _extract_thought_summaries(remediate_interaction):
+            thinking_summaries.append(thought)
+            event_bus.publish_sync(
+                "thought_summary",
+                alert.incident_id,
+                {"model": self.settings.reasoning_model, "step": "remediate", "summary": thought},
+            )
+
         remediation = RemediationPlan.model_validate_json(remediate_interaction.output_text)
         telemetry["interaction_ids"]["remediate"] = getattr(remediate_interaction, "id", None)
         telemetry["latencies_ms"]["remediate"] = round((time.perf_counter() - t_step3) * 1000, 1)
+
+        before_yaml = _read_before_yaml(remediation.target_file)
+        event_bus.publish_sync(
+            "remediation_ready",
+            alert.incident_id,
+            {
+                "model": self.settings.reasoning_model,
+                "plan": remediation.model_dump(),
+                "before_yaml": before_yaml,
+                "after_yaml": remediation.yaml_patch,
+            },
+        )
 
         # --- Step 4: GitOps PR Engine ---
         t_step4 = time.perf_counter()
@@ -263,6 +353,18 @@ class GitOpsOrchestrator:
             status = "dry_run_validated"
         else:
             status = "remediated_pr_opened"
+
+        event_bus.publish_sync(
+            "pr_created",
+            alert.incident_id,
+            {
+                "status": status,
+                "branch": pr_result.get("branch"),
+                "pr_url": pr_result.get("pr_url"),
+                "dry_run": bool(pr_result.get("dry_run", True)),
+                "total_latency_ms": telemetry["latencies_ms"]["total"],
+            },
+        )
 
         return PipelineResult(
             incident_id=alert.incident_id,
