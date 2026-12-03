@@ -1,0 +1,37 @@
+"""Configuration management loaded from .env."""
+
+import os
+from dataclasses import dataclass
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Application settings loaded from environment variables."""
+
+    gemini_api_key: str
+    github_token: str
+    github_repo: str
+    github_base_branch: str
+    grafana_url: str
+    grafana_api_key: str
+    dry_run: bool
+    k8s_mock_mode: bool
+    triage_model: str = "gemini-3.5-flash-lite"
+    reasoning_model: str = "gemini-4-hydrogen"
+
+
+def get_settings() -> Settings:
+    """Return current settings from environment."""
+    return Settings(
+        gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
+        github_token=os.getenv("GITHUB_TOKEN", ""),
+        github_repo=os.getenv("GITHUB_REPO", "example-org/gitops-cluster"),
+        github_base_branch=os.getenv("GITHUB_BASE_BRANCH", "main"),
+        grafana_url=os.getenv("GRAFANA_URL", "http://localhost:3000"),
+        grafana_api_key=os.getenv("GRAFANA_API_KEY", ""),
+        dry_run=os.getenv("DRY_RUN", "true").lower() == "true",
+        k8s_mock_mode=os.getenv("K8S_MOCK_MODE", "true").lower() == "true",
+    )

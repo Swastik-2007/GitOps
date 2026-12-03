@@ -1,0 +1,279 @@
+"""4-step Gemini Interactions API orchestrator for GitOps self-healing."""
+
+import base64
+import json
+import logging
+import time
+from typing import Any
+
+from google import genai
+
+from agent.config import get_settings
+from agent.gitops import create_gitops_pr
+from agent.schemas import (
+    AlertPayload,
+    PipelineResult,
+    RemediationPlan,
+    ToolCallRecord,
+    TriageResult,
+)
+from agent.tools import TOOL_REGISTRY
+from agent.vision import fetch_grafana_snapshot
+
+logger = logging.getLogger(__name__)
+
+# Function declarations for Gemini Interactions API (Step 2)
+INVESTIGATION_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "name": "get_pod_logs",
+        "description": "Fetch recent container logs for a Kubernetes pod (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string", "description": "Kubernetes namespace"},
+                "pod_name": {"type": "string", "description": "Pod name"},
+                "tail_lines": {"type": "integer", "description": "Number of log lines"},
+            },
+            "required": ["namespace", "pod_name"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_pod_events",
+        "description": "Fetch Kubernetes events for a pod (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string", "description": "Kubernetes namespace"},
+                "pod_name": {"type": "string", "description": "Pod name"},
+            },
+            "required": ["namespace", "pod_name"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_recent_git_commits",
+        "description": "List recent Git commits in the repository (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Maximum commits to return"},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_deployment_manifest",
+        "description": "Read a Kubernetes deployment YAML manifest from the repository (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "target_file": {
+                    "type": "string",
+                    "description": "Relative path, e.g. k8s/apps/checkout-service/deployment.yaml",
+                },
+            },
+        },
+    },
+]
+
+
+def _extract_thought_summaries(interaction: Any) -> list[str]:
+    """Extract thought summaries from interaction.steps where step.type == 'thought'."""
+    summaries: list[str] = []
+    steps = getattr(interaction, "steps", None) or []
+    for step in steps:
+        if getattr(step, "type", None) != "thought":
+            continue
+        summary = getattr(step, "summary", None)
+        if isinstance(summary, str) and summary.strip():
+            summaries.append(summary.strip())
+        elif isinstance(summary, list):
+            parts = [getattr(item, "text", "") for item in summary if getattr(item, "text", None)]
+            joined = "\n".join(parts).strip()
+            if joined:
+                summaries.append(joined)
+    return summaries
+
+
+def _extract_function_calls(interaction: Any) -> list[Any]:
+    """Extract pending function_call steps from interaction.steps."""
+    steps = getattr(interaction, "steps", None) or []
+    return [step for step in steps if getattr(step, "type", None) == "function_call"]
+
+
+class GitOpsOrchestrator:
+    """Runs the 4-step triage -> investigate -> remediate -> GitOps PR workflow."""
+
+    def __init__(self, client: genai.Client | None = None) -> None:
+        self.settings = get_settings()
+        self.client = client or genai.Client(api_key=self.settings.gemini_api_key)
+
+    def run(self, alert: AlertPayload) -> PipelineResult:
+        """Execute the full 4-step self-healing pipeline for an incoming alert."""
+        t0 = time.perf_counter()
+        telemetry: dict[str, Any] = {
+            "triage_model": self.settings.triage_model,
+            "reasoning_model": self.settings.reasoning_model,
+            "interaction_ids": {},
+            "latencies_ms": {},
+        }
+
+        # --- Step 1: Fast Triage (gemini-3.5-flash-lite) ---
+        t_step1 = time.perf_counter()
+        triage_prompt = (
+            f"You are an SRE alert triage classifier. Evaluate this Kubernetes alert and decide "
+            f"whether to escalate for deep root-cause analysis.\n"
+            f"Alert JSON: {alert.model_dump_json()}"
+        )
+        triage_interaction = self.client.interactions.create(
+            model=self.settings.triage_model,
+            input=triage_prompt,
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": TriageResult.model_json_schema(),
+            },
+        )
+        triage = TriageResult.model_validate_json(triage_interaction.output_text)
+        telemetry["interaction_ids"]["triage"] = getattr(triage_interaction, "id", None)
+        telemetry["latencies_ms"]["triage"] = round((time.perf_counter() - t_step1) * 1000, 1)
+
+        if not triage.should_escalate:
+            telemetry["latencies_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 1)
+            return PipelineResult(
+                incident_id=alert.incident_id,
+                status="ignored",
+                triage=triage,
+                dry_run=self.settings.dry_run,
+                telemetry=telemetry,
+            )
+
+        # --- Step 2: Multimodal Investigation (gemini-4-hydrogen) ---
+        t_step2 = time.perf_counter()
+        if alert.grafana_snapshot_b64:
+            grafana_b64 = alert.grafana_snapshot_b64
+            grafana_source = "alert_payload"
+        else:
+            png_bytes, grafana_source = fetch_grafana_snapshot(
+                self.settings.grafana_url, alert.deployment, self.settings.grafana_api_key
+            )
+            grafana_b64 = base64.b64encode(png_bytes).decode("utf-8")
+        telemetry["grafana_source"] = grafana_source
+
+        investigate_prompt = (
+            f"You are a Principal SRE investigating incident {alert.incident_id}.\n"
+            f"Namespace: {alert.namespace}, Deployment: {alert.deployment}, Pod: {alert.pod_name}, "
+            f"Alert: {alert.alert_name} ({alert.severity}) at {alert.timestamp}.\n"
+            f"Analyze the attached Grafana memory/CPU snapshot for sawtooth memory-leak or OOM patterns, "
+            f"and use your read-only tools to inspect pod logs, pod events, recent git commits, and the "
+            f"current deployment manifest before summarizing the root cause."
+        )
+
+        interaction = self.client.interactions.create(
+            model=self.settings.reasoning_model,
+            input=[
+                {"type": "text", "text": investigate_prompt},
+                {"type": "image", "data": grafana_b64, "mime_type": "image/png"},
+            ],
+            tools=INVESTIGATION_TOOLS,
+            generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
+        )
+
+        thinking_summaries = _extract_thought_summaries(interaction)
+        tool_calls: list[ToolCallRecord] = []
+
+        # Stateful Function Calling loop using previous_interaction_id
+        for _ in range(5):
+            pending_calls = _extract_function_calls(interaction)
+            if not pending_calls or getattr(interaction, "status", None) == "completed":
+                break
+
+            tool_results: list[dict[str, Any]] = []
+            for call in pending_calls:
+                fn = TOOL_REGISTRY.get(call.name)
+                args = dict(call.arguments or {})
+                if fn is None:
+                    result_obj: Any = {"error": f"Unknown tool: {call.name}"}
+                else:
+                    result_obj = fn(**args)
+
+                result_str = json.dumps(result_obj)
+                tool_calls.append(
+                    ToolCallRecord(
+                        tool_name=call.name,
+                        arguments=args,
+                        result_preview=result_str[:240],
+                    )
+                )
+                tool_results.append(
+                    {
+                        "type": "function_result",
+                        "call_id": call.id,
+                        "name": call.name,
+                        "result": result_str,
+                    }
+                )
+
+            interaction = self.client.interactions.create(
+                model=self.settings.reasoning_model,
+                previous_interaction_id=interaction.id,
+                input=tool_results,
+                tools=INVESTIGATION_TOOLS,
+                generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
+            )
+            thinking_summaries.extend(_extract_thought_summaries(interaction))
+
+        investigation_summary = interaction.output_text or ""
+        telemetry["interaction_ids"]["investigate"] = getattr(interaction, "id", None)
+        telemetry["latencies_ms"]["investigate"] = round((time.perf_counter() - t_step2) * 1000, 1)
+
+        # --- Step 3: Structured Remediation (gemini-4-hydrogen) ---
+        t_step3 = time.perf_counter()
+        remediate_prompt = (
+            "Based on your investigation and the current deployment manifest, produce a safe, "
+            "GitOps-ready Kubernetes YAML remediation plan. Return strictly valid JSON matching the schema."
+        )
+        remediate_interaction = self.client.interactions.create(
+            model=self.settings.reasoning_model,
+            previous_interaction_id=interaction.id,
+            input=remediate_prompt,
+            generation_config={"thinking_level": "high", "thinking_summaries": "auto"},
+            response_format={
+                "type": "text",
+                "mime_type": "application/json",
+                "schema": RemediationPlan.model_json_schema(),
+            },
+        )
+        thinking_summaries.extend(_extract_thought_summaries(remediate_interaction))
+        remediation = RemediationPlan.model_validate_json(remediate_interaction.output_text)
+        telemetry["interaction_ids"]["remediate"] = getattr(remediate_interaction, "id", None)
+        telemetry["latencies_ms"]["remediate"] = round((time.perf_counter() - t_step3) * 1000, 1)
+
+        # --- Step 4: GitOps PR Engine ---
+        t_step4 = time.perf_counter()
+        pr_result = create_gitops_pr(remediation, alert.incident_id, dry_run=self.settings.dry_run)
+        telemetry["latencies_ms"]["gitops_pr"] = round((time.perf_counter() - t_step4) * 1000, 1)
+        telemetry["latencies_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 1)
+
+        if not pr_result.get("success"):
+            status = "failed"
+        elif pr_result.get("dry_run"):
+            status = "dry_run_validated"
+        else:
+            status = "remediated_pr_opened"
+
+        return PipelineResult(
+            incident_id=alert.incident_id,
+            status=status,
+            triage=triage,
+            investigation_summary=investigation_summary,
+            thinking_summaries=thinking_summaries,
+            tool_calls=tool_calls,
+            remediation=remediation,
+            pr_url=pr_result.get("pr_url"),
+            pr_branch=pr_result.get("branch"),
+            dry_run=bool(pr_result.get("dry_run", True)),
+            telemetry=telemetry,
+        )
