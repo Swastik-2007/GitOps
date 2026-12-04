@@ -30,6 +30,17 @@ class Settings:
     fallback_model: str = "gemini-3.5-flash-lite"
 
 
+def _safe_int_env(name: str, default: int) -> int:
+    """Parse a non-negative integer env var safely, falling back on blank/invalid values."""
+    raw = os.getenv(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return default
+
+
 def get_settings() -> Settings:
     """Return current settings from environment."""
     return Settings(
@@ -44,7 +55,7 @@ def get_settings() -> Settings:
         alertmanager_webhook_secret=os.getenv("ALERTMANAGER_WEBHOOK_SECRET", ""),
         agent_api_key=os.getenv("AGENT_API_KEY", ""),
         incident_db_path=os.getenv("INCIDENT_DB_PATH", "data/incidents.db"),
-        dedup_cooldown_seconds=max(0, int(os.getenv("DEDUP_COOLDOWN_SECONDS", "300"))),
+        dedup_cooldown_seconds=_safe_int_env("DEDUP_COOLDOWN_SECONDS", 300),
         slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),
         discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", ""),
         triage_model=os.getenv("TRIAGE_MODEL", "gemini-3.5-flash-lite"),
