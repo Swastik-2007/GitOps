@@ -357,9 +357,13 @@ export default function App() {
               <div>
                 <GitPullRequest size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
                 Branch <code>{prInfo.branch}</code> •{' '}
-                <a href={prInfo.pr_url} target="_blank" rel="noreferrer">
-                  {prInfo.dry_run ? 'Dry-Run PR Validated' : 'View GitHub PR'}
-                </a>
+                {/^https?:\/\//i.test(prInfo.pr_url || '') ? (
+                  <a href={prInfo.pr_url} target="_blank" rel="noopener noreferrer">
+                    {prInfo.dry_run ? 'Dry-Run PR Validated' : 'View GitHub PR'}
+                  </a>
+                ) : (
+                  <span>{prInfo.dry_run ? 'Dry-Run PR Validated' : 'PR Blocked'}</span>
+                )}
               </div>
               <button
                 className="btn btn-success"

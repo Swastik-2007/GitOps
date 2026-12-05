@@ -9,6 +9,8 @@ from pathlib import Path
 from typing import Any
 
 from agent.config import get_settings
+from agent.policy import validate_target_path
+from agent.schemas import validate_k8s_identifier
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -16,18 +18,25 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 def get_pod_logs(namespace: str, pod_name: str, tail_lines: int = 50) -> dict[str, Any]:
     """Fetch recent container logs for a Kubernetes pod (read-only)."""
+    try:
+        safe_ns = validate_k8s_identifier(namespace, "namespace")
+        safe_pod = validate_k8s_identifier(pod_name, "pod_name")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
+    safe_tail = max(1, min(int(tail_lines), 500))
     settings = get_settings()
     if not settings.k8s_mock_mode:
         try:
             proc = subprocess.run(
-                ["kubectl", "logs", pod_name, "-n", namespace, f"--tail={tail_lines}", "--previous"],
+                ["kubectl", "logs", safe_pod, "-n", safe_ns, f"--tail={safe_tail}", "--previous"],
                 capture_output=True,
                 text=True,
                 timeout=10,
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return {"namespace": namespace, "pod_name": pod_name, "source": "kubectl", "logs": proc.stdout}
+                return {"namespace": safe_ns, "pod_name": safe_pod, "source": "kubectl", "logs": proc.stdout}
         except FileNotFoundError:
             logger.warning("kubectl not found; falling back to mock pod logs")
         except Exception as exc:
@@ -44,8 +53,8 @@ def get_pod_logs(namespace: str, pod_name: str, tail_lines: int = 50) -> dict[st
         f"total-vm:248120kB, anon-rss:130944kB, limit:131072kB (128Mi) -> Exit Code 137 (OOMKilled)\n"
     )
     return {
-        "namespace": namespace,
-        "pod_name": pod_name,
+        "namespace": safe_ns,
+        "pod_name": safe_pod,
         "source": "mock_k8s",
         "logs": mock_logs,
     }
@@ -53,6 +62,12 @@ def get_pod_logs(namespace: str, pod_name: str, tail_lines: int = 50) -> dict[st
 
 def get_pod_events(namespace: str, pod_name: str) -> dict[str, Any]:
     """Fetch Kubernetes Warning/Normal events for a pod (read-only)."""
+    try:
+        safe_ns = validate_k8s_identifier(namespace, "namespace")
+        safe_pod = validate_k8s_identifier(pod_name, "pod_name")
+    except ValueError as exc:
+        return {"error": str(exc)}
+
     settings = get_settings()
     if not settings.k8s_mock_mode:
         try:
@@ -62,9 +77,9 @@ def get_pod_events(namespace: str, pod_name: str) -> dict[str, Any]:
                     "get",
                     "events",
                     "-n",
-                    namespace,
+                    safe_ns,
                     "--field-selector",
-                    f"involvedObject.name={pod_name}",
+                    f"involvedObject.name={safe_pod}",
                     "-o",
                     "json",
                 ],
@@ -74,30 +89,31 @@ def get_pod_events(namespace: str, pod_name: str) -> dict[str, Any]:
                 check=False,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                return {"namespace": namespace, "pod_name": pod_name, "source": "kubectl", "events": proc.stdout}
+                return {"namespace": safe_ns, "pod_name": safe_pod, "source": "kubectl", "events": proc.stdout}
         except FileNotFoundError:
             logger.warning("kubectl not found; falling back to mock pod events")
         except Exception as exc:
             logger.warning("kubectl get events failed (%s); falling back to mock events", exc)
 
     return {
-        "namespace": namespace,
-        "pod_name": pod_name,
+        "namespace": safe_ns,
+        "pod_name": safe_pod,
         "source": "mock_k8s",
         "events": [
-            {"type": "Normal", "reason": "Scheduled", "message": f"Successfully assigned {namespace}/{pod_name} to k3s-node-1"},
+            {"type": "Normal", "reason": "Scheduled", "message": f"Successfully assigned {safe_ns}/{safe_pod} to k3s-node-1"},
             {"type": "Normal", "reason": "Pulled", "message": "Container image checkout-service:1.0.0 already present"},
             {"type": "Warning", "reason": "OOMKilling", "message": "Memory cgroup out of memory: Killed process 1 (uvicorn) in container checkout-service (limit=128Mi, exitCode=137)"},
-            {"type": "Warning", "reason": "BackOff", "message": "Back-off restarting failed container checkout-service in pod " + pod_name},
+            {"type": "Warning", "reason": "BackOff", "message": "Back-off restarting failed container checkout-service in pod " + safe_pod},
         ],
     }
 
 
 def get_recent_git_commits(limit: int = 5) -> dict[str, Any]:
     """Read recent Git commits from the repository (read-only)."""
+    safe_limit = max(1, min(int(limit), 20))
     try:
         proc = subprocess.run(
-            ["git", "log", f"-n{limit}", "--pretty=format:%h|%an|%ad|%s", "--date=short"],
+            ["git", "log", f"-n{safe_limit}", "--pretty=format:%h|%an|%ad|%s", "--date=short"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
@@ -128,12 +144,12 @@ def get_recent_git_commits(limit: int = 5) -> dict[str, Any]:
 
 
 def get_deployment_manifest(target_file: str = "k8s/apps/checkout-service/deployment.yaml") -> dict[str, Any]:
-    """Read a Kubernetes manifest file from the repository (read-only)."""
-    clean_rel = target_file.lstrip("/").replace("\\", "/")
+    """Read a Kubernetes YAML manifest file strictly inside k8s/ (read-only)."""
+    ok, msg, clean_rel = validate_target_path(target_file)
+    if not ok:
+        return {"error": f"Access denied: {msg}"}
     full_path = (REPO_ROOT / clean_rel).resolve()
-    if not str(full_path).startswith(str(REPO_ROOT.resolve())):
-        return {"error": "Access denied: path outside repository root"}
-    if not full_path.exists():
+    if not full_path.exists() or not full_path.is_file():
         return {"error": f"Manifest not found: {clean_rel}"}
     return {
         "target_file": clean_rel,

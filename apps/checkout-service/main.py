@@ -7,7 +7,7 @@ an OOMKilled (exit code 137) container crash under tight K8s memory limits.
 import logging
 import os
 import time
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, Query, Response
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("checkout-service")
@@ -50,7 +50,10 @@ def metrics() -> Response:
 
 @app.post("/trigger-oom")
 @app.get("/trigger-oom")
-def trigger_oom(chunk_mb: int = 32, max_chunks: int = 64) -> dict:
+def trigger_oom(
+    chunk_mb: int = Query(default=32, ge=1, le=256),
+    max_chunks: int = Query(default=64, ge=1, le=128),
+) -> dict:
     """Reliably exhaust container memory to trigger OOMKilled (exit code 137)."""
     logger.warning("OOM simulation triggered: allocating %dMB chunks", chunk_mb)
     chunk_bytes = chunk_mb * 1024 * 1024

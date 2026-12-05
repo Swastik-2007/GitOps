@@ -8,11 +8,13 @@ from fastapi.testclient import TestClient
 
 from agent.config import Settings
 from agent.demo_client import DemoGenAIClient
-from agent.gitops import create_gitops_pr, validate_yaml_patch
-from agent.main import app
+from agent.gitops import approve_and_merge_pr, create_gitops_pr, validate_yaml_patch
+from agent.main import _redact_secrets, app
 from agent.orchestrator import GitOpsOrchestrator
 from agent.policy import evaluate_k8s_policy
 from agent.schemas import RemediationPlan, TriageResult
+from agent.tools import get_deployment_manifest, get_pod_events, get_pod_logs
+from agent.vision import fetch_grafana_snapshot
 
 
 def _valid_deployment_yaml(
@@ -368,3 +370,166 @@ def test_alertmanager_webhook_secret_auth_and_injection_guards():
     too_many = {"alerts": [valid_body["alerts"][0]] * 21}
     r_batch = client.post("/api/v1/webhooks/alertmanager", json=too_many)
     assert r_batch.status_code == 422
+
+
+# ---------------------------------------------------------------------------
+# Deep Security Hardening Regression Tests
+# ---------------------------------------------------------------------------
+
+
+def test_yaml_alias_bomb_encoded_path_and_pr_url_ssrf_blocked():
+    # Billion Laughs YAML alias expansion bomb blocked before expansion
+    yaml_bomb = (
+        "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: x\n"
+        "a: &a [lol, lol]\n"
+        "b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a, *a, *a]\n"
+    )
+    report = evaluate_k8s_policy(yaml_bomb, "k8s/apps/checkout-service/deployment.yaml")
+    assert report.passed is False
+    assert any("aliases" in v for v in report.violations)
+
+    # URL-encoded traversal rejected
+    ok, msg = validate_yaml_patch(_valid_deployment_yaml(), "k8s/%2e%2e/.env.yaml")
+    assert ok is False
+    assert "Unsafe target_file" in msg
+
+    # Cross-repo / non-GitHub PR URL merge blocked
+    live_settings = Settings(
+        gemini_api_key="",
+        github_token="ghp_testtoken123",
+        github_repo="Swastik-2007/GitOps",
+        github_base_branch="main",
+        grafana_url="http://localhost:3000",
+        grafana_api_key="",
+        dry_run=False,
+        k8s_mock_mode=True,
+    )
+    with patch("agent.gitops.get_settings", return_value=live_settings):
+        res_evil = approve_and_merge_pr(
+            "INC-SSRF", "gitops-fix/inc-ssrf", "https://evil.example/Swastik-2007/GitOps/pull/1", dry_run=False
+        )
+        assert res_evil["success"] is False
+        assert "Blocked unsafe PR URL" in res_evil["error"]
+
+        res_other_repo = approve_and_merge_pr(
+            "INC-SSRF", "gitops-fix/inc-ssrf", "https://github.com/attacker/other-repo/pull/1", dry_run=False
+        )
+        assert res_other_repo["success"] is False
+        assert "Blocked unsafe PR URL" in res_other_repo["error"]
+
+
+def test_tool_isolation_and_cli_flag_injection_guards():
+    # LLM cannot read .env, GEMINI.md, or agent source via get_deployment_manifest
+    for secret_path in (".env", "GEMINI.md", "agent/config.py", "../.env"):
+        res = get_deployment_manifest(secret_path)
+        assert "error" in res
+        assert "Access denied" in res["error"]
+
+    # CLI flag injection via pod_name or namespace rejected
+    bad_logs = get_pod_logs("production", "--all-namespaces")
+    assert "error" in bad_logs
+    bad_events = get_pod_events("--all-namespaces", "checkout-service-abc")
+    assert "error" in bad_events
+
+
+def test_snapshot_png_validation_and_grafana_scheme_guard():
+    client = TestClient(app)
+    # Non-PNG bytes (e.g. HTML/SVG payload disguised as base64) rejected with 422
+    import base64
+
+    fake_svg_b64 = base64.b64encode(b"<svg onload=alert(1)></svg>").decode("utf-8")
+    resp = client.post(
+        "/api/v1/alerts",
+        json={
+            "incident_id": "INC-IMG-001",
+            "namespace": "production",
+            "pod_name": "checkout-service-abc",
+            "deployment": "checkout-service",
+            "alert_name": "PodOOMKilled",
+            "severity": "critical",
+            "timestamp": "2026-12-05T10:00:00Z",
+            "grafana_snapshot_b64": fake_svg_b64,
+        },
+    )
+    assert resp.status_code == 422
+
+    # Non-HTTP(S) Grafana URL falls back safely instead of making file:// request
+    png_bytes, source = fetch_grafana_snapshot("file:///etc/passwd", "checkout-service", api_key="k")
+    assert source == "mock_grafana_sawtooth"
+    assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
+
+
+def test_agent_api_key_approval_lockout_and_secret_redaction():
+    # 1. Secret redaction masks tokens in error text
+    leaked = "Error calling API with Bearer secret.jwt.tok and AIzaSyDummyKey12345 and github_pat_123ABC"
+    cleaned = _redact_secrets(leaked)
+    assert "secret.jwt.tok" not in cleaned
+    assert "AIzaSyDummyKey12345" not in cleaned
+    assert "github_pat_123ABC" not in cleaned
+    assert "***REDACTED***" in cleaned
+
+    # 2. Failed policy incident cannot be approved (409 Conflict)
+    class UnsafeInteractions:
+        def create(self, **kwargs):
+            if "response_format" in kwargs and "TriageResult" in str(kwargs["response_format"]):
+                return SimpleNamespace(
+                    id="t1",
+                    status="completed",
+                    output_text=TriageResult(
+                        should_escalate=True, priority="P1", category="OOMKilled", reason="OOM"
+                    ).model_dump_json(),
+                    steps=[],
+                )
+            if "response_format" not in kwargs:
+                return SimpleNamespace(id="i1", status="completed", output_text="Done", steps=[])
+            plan = RemediationPlan(
+                root_cause="OOM",
+                confidence_score=0.9,
+                action_type="update_memory_limit",
+                target_file="k8s/apps/checkout-service/deployment.yaml",
+                yaml_patch=_valid_deployment_yaml(extra_pod_spec={"hostPID": True}),
+                risk_level="high",
+                rollback_commit_sha="a1b2c3d",
+            )
+            return SimpleNamespace(id="r1", status="completed", output_text=plan.model_dump_json(), steps=[])
+
+    client = TestClient(app)
+    with patch("agent.main.get_orchestrator", return_value=GitOpsOrchestrator(client=SimpleNamespace(interactions=UnsafeInteractions()))):
+        r_fail = client.post(
+            "/api/v1/alerts",
+            json={
+                "incident_id": "INC-LOCKOUT-1",
+                "namespace": "production",
+                "pod_name": "checkout-service-abc",
+                "deployment": "checkout-service",
+                "alert_name": "PodOOMKilled",
+                "severity": "critical",
+                "timestamp": "2026-12-05T10:00:00Z",
+            },
+        )
+        assert r_fail.status_code == 200
+        assert r_fail.json()["status"] == "failed"
+
+    r_approve = client.post("/api/v1/incidents/INC-LOCKOUT-1/approve")
+    assert r_approve.status_code == 409
+
+    # 3. Optional AGENT_API_KEY protects /simulate-oom and /approve
+    api_protected = Settings(
+        gemini_api_key="",
+        github_token="",
+        github_repo="Swastik-2007/GitOps",
+        github_base_branch="main",
+        grafana_url="http://localhost:3000",
+        grafana_api_key="",
+        dry_run=True,
+        k8s_mock_mode=True,
+        agent_api_key="my-admin-api-key",
+    )
+    with patch("agent.main.get_settings", return_value=api_protected):
+        assert client.post("/api/v1/simulate-oom").status_code == 401
+        assert client.post("/api/v1/simulate-oom", headers={"X-API-Key": "wrong"}).status_code == 401
+        with patch("agent.main.get_orchestrator", return_value=GitOpsOrchestrator(client=DemoGenAIClient())):
+            assert client.post(
+                "/api/v1/simulate-oom", headers={"X-API-Key": "my-admin-api-key"}
+            ).status_code == 200
+

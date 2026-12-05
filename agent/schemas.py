@@ -1,10 +1,14 @@
 """Pydantic v2 schemas for the GitOps Self-Healing Cluster Assistant."""
 
+import base64
+import binascii
 import re
 from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 _K8S_IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_SNAPSHOT_B64_CHARS = 7_000_000  # ~5 MiB decoded PNG
 
 
 def validate_k8s_identifier(value: str, field_name: str) -> str:
@@ -23,18 +27,32 @@ class AlertPayload(BaseModel):
     pod_name: str = Field(..., description="Failing pod name")
     deployment: str = Field(..., description="Target Kubernetes Deployment name")
     alert_name: str = Field(..., description="Prometheus alert name, e.g. PodOOMKilled")
-    severity: str = Field(..., description="Alert severity: critical, warning, info")
-    timestamp: str = Field(..., description="ISO-8601 alert timestamp")
+    severity: str = Field(..., max_length=32, description="Alert severity: critical, warning, info")
+    timestamp: str = Field(..., max_length=64, description="ISO-8601 alert timestamp")
     grafana_snapshot_b64: str | None = Field(
         default=None,
+        max_length=_MAX_SNAPSHOT_B64_CHARS,
         description="Optional base64-encoded PNG of the Grafana memory/CPU dashboard",
     )
-    summary: str | None = Field(default=None, description="Optional alert summary text")
+    summary: str | None = Field(default=None, max_length=1000, description="Optional alert summary text")
 
     @field_validator("incident_id", "namespace", "pod_name", "deployment", "alert_name")
     @classmethod
     def _check_k8s_identifiers(cls, value: str, info: Any) -> str:
         return validate_k8s_identifier(value, info.field_name)
+
+    @field_validator("grafana_snapshot_b64")
+    @classmethod
+    def _check_png_snapshot(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            raw = base64.b64decode(value, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ValueError("grafana_snapshot_b64 must be valid base64") from exc
+        if not raw.startswith(_PNG_MAGIC):
+            raise ValueError("grafana_snapshot_b64 must decode to a valid PNG image")
+        return value
 
 
 class TriageResult(BaseModel):
@@ -98,10 +116,10 @@ class AlertmanagerAlert(BaseModel):
     status: Literal["firing", "resolved"] = "firing"
     labels: dict[str, str] = Field(default_factory=dict)
     annotations: dict[str, str] = Field(default_factory=dict)
-    startsAt: str = ""
-    endsAt: str = ""
-    generatorURL: str = ""
-    fingerprint: str = ""
+    startsAt: str = Field(default="", max_length=64)
+    endsAt: str = Field(default="", max_length=64)
+    generatorURL: str = Field(default="", max_length=512)
+    fingerprint: str = Field(default="", max_length=128)
 
 
 class AlertmanagerWebhookPayload(BaseModel):

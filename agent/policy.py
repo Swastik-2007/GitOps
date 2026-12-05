@@ -38,6 +38,8 @@ MAX_MEMORY_LIMIT_MI = 2048.0
 MAX_MEMORY_SCALE_FACTOR = 4.0
 MIN_REPLICAS = 1
 MAX_REPLICAS = 20
+MAX_YAML_PATCH_BYTES = 100_000
+MAX_YAML_ALIASES = 10
 
 _MEM_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(Ki|Mi|Gi|Ti|K|M|G|T)?\s*$")
 _CPU_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(m)?\s*$")
@@ -97,8 +99,8 @@ def parse_k8s_cpu_millicores(value: str | int | float) -> float:
 
 def validate_target_path(target_file: str) -> tuple[bool, str, str]:
     """Validate that target_file is a safe YAML path inside k8s/."""
-    if not target_file or "\x00" in target_file:
-        return False, f"Unsafe target_file '{target_file}': invalid empty or null path", ""
+    if not target_file or "\x00" in target_file or "%" in target_file:
+        return False, f"Unsafe target_file '{target_file}': invalid or encoded path", ""
 
     clean_path = target_file.lstrip("/").replace("\\", "/")
     parts = [p for p in clean_path.split("/") if p]
@@ -233,7 +235,32 @@ def evaluate_k8s_policy(
             warnings=warnings,
         )
 
+    if len(yaml_patch.encode("utf-8")) > MAX_YAML_PATCH_BYTES:
+        violations.append(
+            f"Policy violation: yaml_patch exceeds {MAX_YAML_PATCH_BYTES} byte safety limit"
+        )
+        return PolicyReport(
+            passed=False,
+            checked_rules=checked_rules,
+            violations=violations,
+            warnings=warnings,
+        )
+
     try:
+        # Pre-scan event stream before expansion to prevent YAML alias-bomb (Billion Laughs) DoS
+        alias_count = sum(
+            1 for event in yaml.parse(yaml_patch) if isinstance(event, yaml.AliasEvent)
+        )
+        if alias_count > MAX_YAML_ALIASES:
+            violations.append(
+                f"Policy violation: YAML contains {alias_count} aliases (max {MAX_YAML_ALIASES})"
+            )
+            return PolicyReport(
+                passed=False,
+                checked_rules=checked_rules,
+                violations=violations,
+                warnings=warnings,
+            )
         docs = list(yaml.safe_load_all(yaml_patch))
     except yaml.YAMLError as exc:
         violations.append(f"Invalid YAML syntax: {exc}")

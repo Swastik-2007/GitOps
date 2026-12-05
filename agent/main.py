@@ -23,12 +23,34 @@ from agent.schemas import (
     AlertmanagerWebhookResponse,
     AlertPayload,
     PipelineResult,
+    validate_k8s_identifier,
 )
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gitops-agent")
 
+MAX_INCIDENTS = 200
 _incidents: list[PipelineResult] = []
+
+_SECRET_REDACTION_PATTERNS = (
+    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
+    re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AIza[0-9A-Za-z\-_]+)\b"),
+)
+
+
+def _redact_secrets(text: str) -> str:
+    """Mask common API keys and bearer tokens before logging or emitting SSE errors."""
+    redacted = text
+    for pattern in _SECRET_REDACTION_PATTERNS:
+        redacted = pattern.sub(lambda m: f"{m.group(1)[:6]}***REDACTED***", redacted)
+    return redacted
+
+
+def _record_incident(result: PipelineResult) -> None:
+    """Prepend incident to bounded in-memory ring buffer."""
+    _incidents.insert(0, result)
+    if len(_incidents) > MAX_INCIDENTS:
+        del _incidents[MAX_INCIDENTS:]
 
 
 @asynccontextmanager
@@ -48,9 +70,9 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "Authorization", "X-Alertmanager-Secret", "X-API-Key"],
 )
 
 
@@ -68,13 +90,13 @@ def _run_pipeline_task(alert: AlertPayload) -> None:
     try:
         orchestrator = get_orchestrator()
         result = orchestrator.run(alert)
-        _incidents.insert(0, result)
+        _record_incident(result)
     except Exception as exc:
         logger.exception("Pipeline execution failed for %s", alert.incident_id)
         event_bus.publish_sync(
             "pipeline_error",
             alert.incident_id,
-            {"error": str(exc)},
+            {"error": _redact_secrets(str(exc))},
         )
 
 
@@ -96,6 +118,21 @@ async def stream_events() -> StreamingResponse:
             "X-Accel-Buffering": "no",
         },
     )
+
+
+def _verify_agent_api_key(request: Request) -> None:
+    """Verify optional AGENT_API_KEY via constant-time comparison when configured."""
+    api_key = get_settings().agent_api_key
+    if not api_key:
+        return
+
+    header_key = request.headers.get("X-API-Key", "")
+    auth_header = request.headers.get("Authorization", "")
+    bearer_key = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+
+    provided = header_key or bearer_key
+    if not provided or not hmac.compare_digest(provided, api_key):
+        raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
 def _verify_alertmanager_secret(request: Request) -> None:
@@ -157,11 +194,12 @@ def _alertmanager_to_alert_payload(
 
 
 @app.post("/api/v1/alerts", response_model=PipelineResult)
-def receive_alert(alert: AlertPayload) -> PipelineResult:
+def receive_alert(alert: AlertPayload, request: Request) -> PipelineResult:
     """Receive Alertmanager webhook JSON and execute the 4-step Gemini workflow."""
+    _verify_agent_api_key(request)
     orchestrator = get_orchestrator()
     result = orchestrator.run(alert)
-    _incidents.insert(0, result)
+    _record_incident(result)
     return result
 
 
@@ -192,7 +230,7 @@ def receive_alertmanager_webhook(
         orchestrator = get_orchestrator()
         for alert_payload in firing_payloads:
             result = orchestrator.run(alert_payload)
-            _incidents.insert(0, result)
+            _record_incident(result)
             results.append(result)
 
     return AlertmanagerWebhookResponse(
@@ -204,8 +242,9 @@ def receive_alertmanager_webhook(
 
 
 @app.post("/api/v1/simulate-oom")
-def simulate_oom(background_tasks: BackgroundTasks) -> dict[str, str]:
+def simulate_oom(background_tasks: BackgroundTasks, request: Request) -> dict[str, str]:
     """Trigger a synthetic PodOOMKilled alert into the pipeline asynchronously."""
+    _verify_agent_api_key(request)
     incident_id = f"INC-OOM-{uuid.uuid4().hex[:6].upper()}"
     alert = AlertPayload(
         incident_id=incident_id,
@@ -221,14 +260,27 @@ def simulate_oom(background_tasks: BackgroundTasks) -> dict[str, str]:
 
 
 @app.post("/api/v1/incidents/{incident_id}/approve")
-def approve_incident_pr(incident_id: str) -> dict:
+def approve_incident_pr(incident_id: str, request: Request) -> dict:
     """Approve and merge the GitOps Pull Request for an incident."""
-    incident = next((inc for inc in _incidents if inc.incident_id == incident_id), None)
+    _verify_agent_api_key(request)
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    incident = next((inc for inc in _incidents if inc.incident_id == safe_id), None)
     if incident is None:
-        raise HTTPException(status_code=404, detail=f"Incident {incident_id} not found")
+        raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
+    if incident.status == "failed" or (
+        incident.policy_report is not None and not incident.policy_report.passed
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=f"Cannot approve incident {safe_id}: policy validation failed",
+        )
 
     merge_result = approve_and_merge_pr(
-        incident_id=incident_id,
+        incident_id=safe_id,
         pr_branch=incident.pr_branch,
         pr_url=incident.pr_url,
         dry_run=incident.dry_run,
@@ -236,7 +288,7 @@ def approve_incident_pr(incident_id: str) -> dict:
     if not merge_result.get("success"):
         raise HTTPException(status_code=502, detail=merge_result.get("error", "Merge failed"))
 
-    event_bus.publish_sync("pr_approved", incident_id, merge_result)
+    event_bus.publish_sync("pr_approved", safe_id, merge_result)
     return merge_result
 
 

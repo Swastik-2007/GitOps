@@ -6,6 +6,7 @@ YAML patches and GitHub Pull Requests for ArgoCD reconciliation.
 
 import base64
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from agent.schemas import PolicyReport, RemediationPlan
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parent.parent
+_PR_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)/?$")
 
 
 def _read_existing_manifest(target_file: str) -> str:
@@ -171,11 +173,15 @@ def approve_and_merge_pr(
             "message": "Dry-run PR approved & merged; ArgoCD self-heal sync simulated.",
         }
 
-    # Extract PR number from GitHub HTML URL (.../pull/<number>)
-    try:
-        pr_number = int(pr_url.rstrip("/").split("/")[-1])
-    except ValueError as exc:
-        return {"success": False, "merged": False, "error": f"Invalid PR URL '{pr_url}': {exc}"}
+    # Validate PR URL strictly matches https://github.com/<configured-repo>/pull/<number>
+    match = _PR_URL_RE.match(pr_url.strip())
+    if not match or match.group(1).lower() != settings.github_repo.lower():
+        return {
+            "success": False,
+            "merged": False,
+            "error": f"Blocked unsafe PR URL '{pr_url}': does not match repo '{settings.github_repo}'",
+        }
+    pr_number = int(match.group(2))
 
     headers = {
         "Authorization": f"Bearer {settings.github_token}",

@@ -9,6 +9,9 @@ from typing import Any, AsyncGenerator
 logger = logging.getLogger(__name__)
 
 
+MAX_SSE_SUBSCRIBERS = 100
+
+
 class EventBus:
     """Thread-safe pub/sub event bus broadcasting JSON events to SSE subscribers."""
 
@@ -21,7 +24,9 @@ class EventBus:
         self._loop = loop
 
     def subscribe(self) -> asyncio.Queue[str]:
-        """Register a new SSE client queue."""
+        """Register a new SSE client queue (bounded to prevent memory exhaustion)."""
+        if len(self._subscribers) >= MAX_SSE_SUBSCRIBERS:
+            raise RuntimeError("Too many active SSE subscribers")
         q: asyncio.Queue[str] = asyncio.Queue(maxsize=256)
         self._subscribers.add(q)
         return q

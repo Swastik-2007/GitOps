@@ -73,11 +73,23 @@ def generate_mock_grafana_png(output_path: str | Path | None = None) -> bytes:
 def fetch_grafana_snapshot(grafana_url: str, deployment: str, api_key: str = "") -> tuple[bytes, str]:
     """Attempt to fetch a live Grafana panel PNG, falling back to mock PNG locally."""
     if grafana_url and "localhost" not in grafana_url and api_key:
+        if not grafana_url.startswith(("http://", "https://")):
+            logger.warning("Blocked non-HTTP(S) Grafana URL scheme")
+            return generate_mock_grafana_png(), "mock_grafana_sawtooth"
         try:
             headers = {"Authorization": f"Bearer {api_key}"}
-            url = f"{grafana_url.rstrip('/')}/render/d-solo/pod-memory/pod-memory?var-deployment={deployment}&width=800&height=400"
-            resp = httpx.get(url, headers=headers, timeout=5.0)
-            if resp.status_code == 200 and resp.headers.get("content-type", "").startswith("image/png"):
+            url = f"{grafana_url.rstrip('/')}/render/d-solo/pod-memory/pod-memory"
+            resp = httpx.get(
+                url,
+                params={"var-deployment": deployment, "width": 800, "height": 400},
+                headers=headers,
+                timeout=5.0,
+            )
+            if (
+                resp.status_code == 200
+                and resp.headers.get("content-type", "").startswith("image/png")
+                and resp.content.startswith(b"\x89PNG\r\n\x1a\n")
+            ):
                 return resp.content, "live_grafana"
         except Exception as exc:
             logger.warning("Grafana snapshot fetch failed (%s); using mock sawtooth PNG", exc)
