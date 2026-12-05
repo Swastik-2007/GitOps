@@ -143,6 +143,18 @@ body {
   border: 1px solid rgba(56, 189, 248, 0.45);
 }
 
+.status-Verifying {
+  background: rgba(245, 158, 11, 0.15);
+  color: #fbbf24;
+  border: 1px solid rgba(245, 158, 11, 0.45);
+}
+
+.status-Regressed {
+  background: rgba(239, 68, 68, 0.2);
+  color: #fca5a5;
+  border: 1px solid rgba(239, 68, 68, 0.5);
+}
+
 .pod-card {
   background: #0d131f;
   border: 1px solid var(--panel-border);
@@ -197,6 +209,11 @@ body {
 
 .btn-success {
   background: linear-gradient(135deg, #059669, #10b981);
+  color: white;
+}
+
+.btn-warning {
+  background: linear-gradient(135deg, #d97706, #b45309);
   color: white;
 }
 

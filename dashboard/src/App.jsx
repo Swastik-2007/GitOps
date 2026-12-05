@@ -7,6 +7,7 @@ import {
   Cpu,
   Flame,
   GitPullRequest,
+  RotateCcw,
   Terminal,
 } from 'lucide-react'
 
@@ -43,9 +44,12 @@ export default function App() {
   const [remediation, setRemediation] = useState(null)
   const [diffYaml, setDiffYaml] = useState({ before: '', after: '', unified: '' })
   const [prInfo, setPrInfo] = useState(null)
+  const [verificationStatus, setVerificationStatus] = useState(null)
+  const [rollbackInfo, setRollbackInfo] = useState(null)
   const [errorMessage, setErrorMessage] = useState(null)
   const [isSimulating, setIsSimulating] = useState(false)
   const [isApproving, setIsApproving] = useState(false)
+  const [isRollingBack, setIsRollingBack] = useState(false)
 
   useEffect(() => {
     const es = new EventSource(`${API_BASE}/api/v1/stream`)
@@ -72,6 +76,8 @@ export default function App() {
             setLatencyMs(0)
             setRemediation(null)
             setPrInfo(null)
+            setVerificationStatus(null)
+            setRollbackInfo(null)
             setErrorMessage(null)
             setFeed([
               {
@@ -170,7 +176,8 @@ export default function App() {
             break
 
           case 'pr_approved':
-            setPodStatus('Healed')
+            setPodStatus('Verifying')
+            setVerificationStatus('verifying')
             setIsApproving(false)
             setFeed((prev) => [
               ...prev,
@@ -179,6 +186,60 @@ export default function App() {
                 kind: 'triage',
                 label: 'GitOps PR Approved & Merged',
                 text: msg.data.message || 'ArgoCD reconciliation triggered.',
+              },
+            ])
+            break
+
+          case 'verification_started':
+            setVerificationStatus('verifying')
+            setFeed((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-verify-start`,
+                kind: 'tool',
+                label: 'Post-Merge Verification Started',
+                text: `Polling rollout health for ${msg.data.namespace}/${msg.data.deployment}...`,
+              },
+            ])
+            break
+
+          case 'verification_complete':
+            setVerificationStatus(msg.data.status || (msg.data.healthy ? 'healthy' : 'regressed'))
+            setPodStatus(msg.data.healthy ? 'Healed' : 'Regressed')
+            setFeed((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-verify-done`,
+                kind: msg.data.healthy ? 'triage' : 'tool',
+                label: `Post-Merge Verification • ${msg.data.healthy ? 'Healthy' : 'Regressed'}`,
+                text: msg.data.message || 'Verification finished.',
+              },
+            ])
+            break
+
+          case 'rollback_pr_created':
+            setIsRollingBack(false)
+            setRollbackInfo(msg.data)
+            setFeed((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-rollback`,
+                kind: 'triage',
+                label: `Rollback PR Created (${msg.data.target_sha})`,
+                text: msg.data.message || 'Rollback PR opened.',
+              },
+            ])
+            break
+
+          case 'alert_deduplicated':
+            setIsSimulating(false)
+            setFeed((prev) => [
+              ...prev,
+              {
+                id: `${Date.now()}-dedup`,
+                kind: 'tool',
+                label: 'Alert Deduplicated',
+                text: `Suppressed duplicate alert; active PR already open from ${msg.data.original_incident_id}.`,
               },
             ])
             break
@@ -220,6 +281,22 @@ export default function App() {
     } catch (err) {
       console.error('Approve PR failed:', err)
       setIsApproving(false)
+    }
+  }
+
+  async function handleRollbackPr() {
+    if (!incidentId) return
+    setIsRollingBack(true)
+    try {
+      const resp = await fetch(`${API_BASE}/api/v1/incidents/${incidentId}/rollback`, {
+        method: 'POST',
+      })
+      if (!resp.ok) {
+        setIsRollingBack(false)
+      }
+    } catch (err) {
+      console.error('Rollback PR failed:', err)
+      setIsRollingBack(false)
     }
   }
 
@@ -364,19 +441,54 @@ export default function App() {
                 ) : (
                   <span>{prInfo.dry_run ? 'Dry-Run PR Validated' : 'PR Blocked'}</span>
                 )}
+                {verificationStatus && (
+                  <span style={{ marginLeft: 8, opacity: 0.85 }}>
+                    • Verification: <strong>{verificationStatus}</strong>
+                  </span>
+                )}
               </div>
-              <button
-                className="btn btn-success"
-                onClick={handleApprovePr}
-                disabled={isApproving || podStatus === 'Healed'}
-              >
-                <CheckCircle2 size={16} />
-                {podStatus === 'Healed'
-                  ? 'Merged & Healed'
-                  : isApproving
-                    ? 'Merging...'
-                    : 'Approve & Merge GitOps PR'}
-              </button>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button
+                  className="btn btn-success"
+                  onClick={handleApprovePr}
+                  disabled={isApproving || verificationStatus !== null}
+                >
+                  <CheckCircle2 size={16} />
+                  {podStatus === 'Healed'
+                    ? 'Merged & Healed'
+                    : verificationStatus === 'verifying'
+                      ? 'Verifying...'
+                      : isApproving
+                        ? 'Merging...'
+                        : 'Approve & Merge GitOps PR'}
+                </button>
+                {verificationStatus !== null && (
+                  <button
+                    className="btn btn-warning"
+                    onClick={handleRollbackPr}
+                    disabled={isRollingBack || rollbackInfo !== null}
+                  >
+                    <RotateCcw size={16} />
+                    {rollbackInfo
+                      ? 'Rollback PR Open'
+                      : isRollingBack
+                        ? 'Rolling back...'
+                        : 'One-Click Rollback'}
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
+
+          {rollbackInfo && /^https?:\/\//i.test(rollbackInfo.rollback_pr_url || '') && (
+            <div className="pr-banner" style={{ marginTop: 8 }}>
+              <div>
+                <RotateCcw size={16} style={{ verticalAlign: 'middle', marginRight: 6 }} />
+                Rollback Branch <code>{rollbackInfo.rollback_branch}</code> •{' '}
+                <a href={rollbackInfo.rollback_pr_url} target="_blank" rel="noopener noreferrer">
+                  {rollbackInfo.dry_run ? 'Dry-Run Rollback PR' : 'View Rollback PR'}
+                </a>
+              </div>
             </div>
           )}
         </section>

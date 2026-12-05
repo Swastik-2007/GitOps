@@ -7,6 +7,7 @@ YAML patches and GitHub Pull Requests for ArgoCD reconciliation.
 import base64
 import logging
 import re
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -14,11 +15,12 @@ import httpx
 
 from agent.config import get_settings
 from agent.policy import evaluate_k8s_policy, validate_target_path
-from agent.schemas import PolicyReport, RemediationPlan
+from agent.schemas import PolicyReport, RemediationPlan, validate_k8s_identifier
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PR_URL_RE = re.compile(r"^https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)/?$")
+_GIT_SHA_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 
 
 def _read_existing_manifest(target_file: str) -> str:
@@ -209,5 +211,149 @@ def approve_and_merge_pr(
         "branch": pr_branch,
         "pr_url": pr_url,
         "message": merge_data.get("message", "Pull Request merged"),
+    }
+
+
+def _read_manifest_at_sha(clean_target: str, safe_sha: str) -> str:
+    """Safely read a repository manifest at a specific Git SHA (read-only)."""
+    proc = subprocess.run(
+        ["git", "show", f"{safe_sha}:{clean_target}"],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    if proc.returncode == 0 and proc.stdout.strip():
+        return proc.stdout
+    return ""
+
+
+def create_rollback_pr(
+    incident_id: str,
+    target_file: str,
+    rollback_commit_sha: str,
+    dry_run: bool | None = None,
+) -> dict[str, Any]:
+    """Open a GitHub Pull Request reverting target_file back to rollback_commit_sha."""
+    settings = get_settings()
+    is_dry_run = settings.dry_run if dry_run is None else dry_run
+
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        return {"success": False, "error": str(exc), "rollback_pr_url": None, "rollback_branch": None}
+
+    ok_path, path_msg, clean_target = validate_target_path(target_file)
+    if not ok_path:
+        return {"success": False, "error": path_msg, "rollback_pr_url": None, "rollback_branch": None}
+
+    clean_sha = rollback_commit_sha.strip()
+    if not _GIT_SHA_RE.match(clean_sha):
+        return {
+            "success": False,
+            "error": f"Invalid rollback_commit_sha '{rollback_commit_sha}': must be 7-40 hex chars",
+            "rollback_pr_url": None,
+            "rollback_branch": None,
+        }
+
+    branch_name = f"gitops-rollback/{safe_id.lower()}"
+    rollback_yaml = _read_manifest_at_sha(clean_target, clean_sha)
+
+    if is_dry_run or not settings.github_token:
+        if not rollback_yaml:
+            rollback_yaml = _read_existing_manifest(clean_target)
+        if rollback_yaml:
+            report = evaluate_k8s_policy(rollback_yaml, clean_target, before_yaml="")
+            if not report.passed:
+                return {
+                    "success": False,
+                    "error": "; ".join(report.violations),
+                    "rollback_pr_url": None,
+                    "rollback_branch": None,
+                }
+        return {
+            "success": True,
+            "dry_run": True,
+            "incident_id": safe_id,
+            "target_sha": clean_sha,
+            "rollback_branch": branch_name,
+            "rollback_pr_url": f"https://github.com/{settings.github_repo}/pull/dry-run-rollback-{safe_id}",
+            "message": f"Dry-run rollback PR validated against commit {clean_sha}.",
+        }
+
+    headers = {
+        "Authorization": f"Bearer {settings.github_token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    base_api = f"https://api.github.com/repos/{settings.github_repo}"
+
+    with httpx.Client(timeout=15.0, headers=headers) as client:
+        if not rollback_yaml:
+            hist_resp = client.get(f"{base_api}/contents/{clean_target}", params={"ref": clean_sha})
+            hist_resp.raise_for_status()
+            encoded = hist_resp.json().get("content", "")
+            rollback_yaml = base64.b64decode(encoded).decode("utf-8")
+
+        report = evaluate_k8s_policy(rollback_yaml, clean_target, before_yaml="")
+        if not report.passed:
+            return {
+                "success": False,
+                "error": "; ".join(report.violations),
+                "rollback_pr_url": None,
+                "rollback_branch": None,
+            }
+
+        ref_resp = client.get(f"{base_api}/git/ref/heads/{settings.github_base_branch}")
+        ref_resp.raise_for_status()
+        base_sha = ref_resp.json()["object"]["sha"]
+
+        create_ref = client.post(
+            f"{base_api}/git/refs",
+            json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+        )
+        if create_ref.status_code not in (200, 201, 422):
+            create_ref.raise_for_status()
+
+        file_resp = client.get(f"{base_api}/contents/{clean_target}", params={"ref": branch_name})
+        file_sha = file_resp.json().get("sha") if file_resp.status_code == 200 else None
+
+        commit_payload: dict[str, Any] = {
+            "message": f"revert(k8s): rollback {clean_target} to {clean_sha} ({safe_id})",
+            "content": base64.b64encode(rollback_yaml.encode("utf-8")).decode("utf-8"),
+            "branch": branch_name,
+        }
+        if file_sha:
+            commit_payload["sha"] = file_sha
+
+        put_resp = client.put(f"{base_api}/contents/{clean_target}", json=commit_payload)
+        put_resp.raise_for_status()
+
+        pr_resp = client.post(
+            f"{base_api}/pulls",
+            json={
+                "title": f"[GitOps Rollback] Revert {clean_target} to {clean_sha} ({safe_id})",
+                "head": branch_name,
+                "base": settings.github_base_branch,
+                "body": (
+                    f"### Automated SRE Rollback\n"
+                    f"- **Incident:** `{safe_id}`\n"
+                    f"- **Target File:** `{clean_target}`\n"
+                    f"- **Reverting To Commit:** `{clean_sha}`\n"
+                ),
+            },
+        )
+        pr_resp.raise_for_status()
+        pr_data = pr_resp.json()
+
+    return {
+        "success": True,
+        "dry_run": False,
+        "incident_id": safe_id,
+        "target_sha": clean_sha,
+        "rollback_branch": branch_name,
+        "rollback_pr_url": pr_data.get("html_url"),
+        "message": f"Rollback PR opened to revert {clean_target} to {clean_sha}.",
     }
 

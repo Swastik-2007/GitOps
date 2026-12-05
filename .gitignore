@@ -19,3 +19,8 @@ Thumbs.db
 # Node / Dashboard (for Phase 2)
 dashboard/node_modules/
 dashboard/dist/
+
+# Persistent incident store
+data/
+*.db
+*.sqlite3

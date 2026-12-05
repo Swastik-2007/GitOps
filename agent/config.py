@@ -21,6 +21,8 @@ class Settings:
     k8s_mock_mode: bool
     alertmanager_webhook_secret: str = ""
     agent_api_key: str = ""
+    incident_db_path: str = "data/incidents.db"
+    dedup_cooldown_seconds: int = 300
     triage_model: str = "gemini-3.5-flash-lite"
     reasoning_model: str = "gemini-4-hydrogen"
     fallback_model: str = "gemini-3.5-flash-lite"
@@ -39,6 +41,8 @@ def get_settings() -> Settings:
         k8s_mock_mode=os.getenv("K8S_MOCK_MODE", "true").lower() == "true",
         alertmanager_webhook_secret=os.getenv("ALERTMANAGER_WEBHOOK_SECRET", ""),
         agent_api_key=os.getenv("AGENT_API_KEY", ""),
+        incident_db_path=os.getenv("INCIDENT_DB_PATH", "data/incidents.db"),
+        dedup_cooldown_seconds=max(0, int(os.getenv("DEDUP_COOLDOWN_SECONDS", "300"))),
         triage_model=os.getenv("TRIAGE_MODEL", "gemini-3.5-flash-lite"),
         reasoning_model=os.getenv("REASONING_MODEL", "gemini-4-hydrogen"),
         fallback_model=os.getenv("FALLBACK_MODEL", "gemini-3.5-flash-lite"),

@@ -149,8 +149,17 @@ class PipelineResult(BaseModel):
     """Full end-to-end response from POST /api/v1/alerts."""
 
     incident_id: str
-    status: Literal["ignored", "remediated_pr_opened", "dry_run_validated", "failed"]
+    status: Literal[
+        "ignored",
+        "remediated_pr_opened",
+        "dry_run_validated",
+        "deduplicated",
+        "failed",
+    ]
     triage: TriageResult
+    namespace: str = ""
+    deployment: str = ""
+    alert_name: str = ""
     investigation_summary: str = ""
     thinking_summaries: list[str] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
@@ -159,4 +168,8 @@ class PipelineResult(BaseModel):
     pr_url: str | None = None
     pr_branch: str | None = None
     dry_run: bool = True
+    merged: bool = False
+    verification_status: Literal["pending", "verifying", "healthy", "regressed"] | None = None
+    rollback_pr_url: str | None = None
+    deduplicated_from: str | None = None
     telemetry: dict[str, Any] = Field(default_factory=dict)

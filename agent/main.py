@@ -15,7 +15,7 @@ from fastapi.responses import StreamingResponse
 from agent.config import get_settings
 from agent.demo_client import DemoGenAIClient
 from agent.events import event_bus
-from agent.gitops import approve_and_merge_pr
+from agent.gitops import approve_and_merge_pr, create_rollback_pr
 from agent.orchestrator import GitOpsOrchestrator
 from agent.schemas import (
     AlertmanagerAlert,
@@ -25,12 +25,14 @@ from agent.schemas import (
     PipelineResult,
     validate_k8s_identifier,
 )
+from agent.store import IncidentStore
+from agent.tools import verify_deployment_recovery
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gitops-agent")
 
-MAX_INCIDENTS = 200
-_incidents: list[PipelineResult] = []
+_store: IncidentStore | None = None
+_store_db_path: str | None = None
 
 _SECRET_REDACTION_PATTERNS = (
     re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
@@ -46,11 +48,21 @@ def _redact_secrets(text: str) -> str:
     return redacted
 
 
-def _record_incident(result: PipelineResult) -> None:
-    """Prepend incident to bounded in-memory ring buffer."""
-    _incidents.insert(0, result)
-    if len(_incidents) > MAX_INCIDENTS:
-        del _incidents[MAX_INCIDENTS:]
+def get_store() -> IncidentStore:
+    """Return SQLite-backed IncidentStore, reinitializing if INCIDENT_DB_PATH changed."""
+    global _store, _store_db_path
+    db_path = get_settings().incident_db_path
+    if _store is None or _store_db_path != db_path:
+        _store = IncidentStore(db_path)
+        _store_db_path = db_path
+    return _store
+
+
+def reset_store() -> None:
+    """Clear cached IncidentStore handle (used in tests)."""
+    global _store, _store_db_path
+    _store = None
+    _store_db_path = None
 
 
 @asynccontextmanager
@@ -85,12 +97,61 @@ def get_orchestrator() -> GitOpsOrchestrator:
     return GitOpsOrchestrator()
 
 
-def _run_pipeline_task(alert: AlertPayload) -> None:
-    """Execute orchestrator pipeline and store result, emitting pipeline_error on failure."""
+def _execute_or_dedup(alert: AlertPayload, *, allow_dedup: bool = True) -> PipelineResult:
+    """Deduplicate repeat alerts against active unmerged PRs or run the orchestrator."""
+    store = get_store()
+    settings = get_settings()
+
+    if allow_dedup:
+        existing = store.find_recent_duplicate(
+            namespace=alert.namespace,
+            deployment=alert.deployment,
+            alert_name=alert.alert_name,
+            cooldown_seconds=settings.dedup_cooldown_seconds,
+        )
+        if existing is not None:
+            dedup_result = PipelineResult(
+                incident_id=alert.incident_id,
+                status="deduplicated",
+                triage=existing.triage,
+                namespace=alert.namespace,
+                deployment=alert.deployment,
+                alert_name=alert.alert_name,
+                investigation_summary=(
+                    f"Deduplicated against active unmerged incident {existing.incident_id}."
+                ),
+                remediation=existing.remediation,
+                policy_report=existing.policy_report,
+                pr_url=existing.pr_url,
+                pr_branch=existing.pr_branch,
+                dry_run=existing.dry_run,
+                deduplicated_from=existing.incident_id,
+                telemetry={"deduplicated": True, "original_incident_id": existing.incident_id},
+            )
+            store.save(dedup_result)
+            event_bus.publish_sync(
+                "alert_deduplicated",
+                alert.incident_id,
+                {
+                    "original_incident_id": existing.incident_id,
+                    "pr_url": existing.pr_url,
+                    "branch": existing.pr_branch,
+                    "namespace": alert.namespace,
+                    "deployment": alert.deployment,
+                },
+            )
+            return dedup_result
+
+    orchestrator = get_orchestrator()
+    result = orchestrator.run(alert)
+    store.save(result)
+    return result
+
+
+def _run_pipeline_task(alert: AlertPayload, *, allow_dedup: bool = False) -> None:
+    """Execute orchestrator pipeline and persist result, emitting pipeline_error on failure."""
     try:
-        orchestrator = get_orchestrator()
-        result = orchestrator.run(alert)
-        _record_incident(result)
+        _execute_or_dedup(alert, allow_dedup=allow_dedup)
     except Exception as exc:
         logger.exception("Pipeline execution failed for %s", alert.incident_id)
         event_bus.publish_sync(
@@ -98,6 +159,30 @@ def _run_pipeline_task(alert: AlertPayload) -> None:
             alert.incident_id,
             {"error": _redact_secrets(str(exc))},
         )
+
+
+def _run_post_merge_verification(
+    incident_id: str,
+    namespace: str,
+    deployment: str,
+    *,
+    simulate_regression: bool = False,
+) -> dict:
+    """Verify post-merge deployment recovery and update SQLite + SSE stream."""
+    event_bus.publish_sync(
+        "verification_started",
+        incident_id,
+        {"namespace": namespace, "deployment": deployment},
+    )
+    verification = verify_deployment_recovery(
+        namespace=namespace,
+        deployment=deployment,
+        simulate_regression=simulate_regression,
+    )
+    status = "healthy" if verification.get("healthy") else "regressed"
+    get_store().update_lifecycle(incident_id, verification_status=status)
+    event_bus.publish_sync("verification_complete", incident_id, verification)
+    return verification
 
 
 @app.get("/health")
@@ -197,10 +282,7 @@ def _alertmanager_to_alert_payload(
 def receive_alert(alert: AlertPayload, request: Request) -> PipelineResult:
     """Receive Alertmanager webhook JSON and execute the 4-step Gemini workflow."""
     _verify_agent_api_key(request)
-    orchestrator = get_orchestrator()
-    result = orchestrator.run(alert)
-    _record_incident(result)
-    return result
+    return _execute_or_dedup(alert, allow_dedup=True)
 
 
 @app.post("/api/v1/webhooks/alertmanager", response_model=AlertmanagerWebhookResponse)
@@ -225,13 +307,7 @@ def receive_alertmanager_webhook(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    results: list[PipelineResult] = []
-    if firing_payloads:
-        orchestrator = get_orchestrator()
-        for alert_payload in firing_payloads:
-            result = orchestrator.run(alert_payload)
-            _record_incident(result)
-            results.append(result)
+    results = [_execute_or_dedup(alert_payload, allow_dedup=True) for alert_payload in firing_payloads]
 
     return AlertmanagerWebhookResponse(
         received=len(payload.alerts),
@@ -255,28 +331,34 @@ def simulate_oom(background_tasks: BackgroundTasks, request: Request) -> dict[st
         severity="critical",
         timestamp=datetime.now(timezone.utc).isoformat(),
     )
-    background_tasks.add_task(_run_pipeline_task, alert)
+    background_tasks.add_task(_run_pipeline_task, alert, allow_dedup=False)
     return {"incident_id": incident_id, "status": "queued"}
 
 
 @app.post("/api/v1/incidents/{incident_id}/approve")
-def approve_incident_pr(incident_id: str, request: Request) -> dict:
-    """Approve and merge the GitOps Pull Request for an incident."""
+def approve_incident_pr(
+    incident_id: str,
+    background_tasks: BackgroundTasks,
+    request: Request,
+    simulate_regression: bool = False,
+) -> dict:
+    """Approve and merge the GitOps Pull Request and trigger post-merge health verification."""
     _verify_agent_api_key(request)
     try:
         safe_id = validate_k8s_identifier(incident_id, "incident_id")
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
-    incident = next((inc for inc in _incidents if inc.incident_id == safe_id), None)
+    store = get_store()
+    incident = store.get(safe_id)
     if incident is None:
         raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
-    if incident.status == "failed" or (
+    if incident.status in ("failed", "ignored") or (
         incident.policy_report is not None and not incident.policy_report.passed
     ):
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot approve incident {safe_id}: policy validation failed",
+            detail=f"Cannot approve incident {safe_id}: policy validation failed or ignored",
         )
 
     merge_result = approve_and_merge_pr(
@@ -288,11 +370,77 @@ def approve_incident_pr(incident_id: str, request: Request) -> dict:
     if not merge_result.get("success"):
         raise HTTPException(status_code=502, detail=merge_result.get("error", "Merge failed"))
 
+    store.update_lifecycle(safe_id, merged=True, verification_status="verifying")
     event_bus.publish_sync("pr_approved", safe_id, merge_result)
-    return merge_result
+
+    ns = incident.namespace or "production"
+    dep = incident.deployment or "checkout-service"
+    background_tasks.add_task(
+        _run_post_merge_verification,
+        safe_id,
+        ns,
+        dep,
+        simulate_regression=simulate_regression,
+    )
+    return {**merge_result, "verification_status": "verifying"}
+
+
+@app.post("/api/v1/incidents/{incident_id}/verify")
+def verify_incident_recovery(
+    incident_id: str,
+    request: Request,
+    simulate_regression: bool = False,
+) -> dict:
+    """Run post-merge Kubernetes rollout/pod health verification on demand."""
+    _verify_agent_api_key(request)
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    incident = get_store().get(safe_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
+
+    return _run_post_merge_verification(
+        safe_id,
+        incident.namespace or "production",
+        incident.deployment or "checkout-service",
+        simulate_regression=simulate_regression,
+    )
+
+
+@app.post("/api/v1/incidents/{incident_id}/rollback")
+def rollback_incident_pr(incident_id: str, request: Request) -> dict:
+    """Create a GitHub rollback PR reverting the target manifest to rollback_commit_sha."""
+    _verify_agent_api_key(request)
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    store = get_store()
+    incident = store.get(safe_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
+    if incident.remediation is None:
+        raise HTTPException(status_code=409, detail=f"Incident {safe_id} has no remediation to roll back")
+
+    rb_result = create_rollback_pr(
+        incident_id=safe_id,
+        target_file=incident.remediation.target_file,
+        rollback_commit_sha=incident.remediation.rollback_commit_sha,
+        dry_run=incident.dry_run,
+    )
+    if not rb_result.get("success"):
+        raise HTTPException(status_code=400, detail=rb_result.get("error", "Rollback failed"))
+
+    store.update_lifecycle(safe_id, rollback_pr_url=rb_result.get("rollback_pr_url"))
+    event_bus.publish_sync("rollback_pr_created", safe_id, rb_result)
+    return rb_result
 
 
 @app.get("/api/v1/incidents", response_model=list[PipelineResult])
 def list_incidents() -> list[PipelineResult]:
-    """Return processed incidents (most recent first)."""
-    return _incidents
+    """Return persisted incidents (most recent first)."""
+    return get_store().list_recent(limit=200)
