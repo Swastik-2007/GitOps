@@ -23,6 +23,8 @@ class Settings:
     agent_api_key: str = ""
     incident_db_path: str = "data/incidents.db"
     dedup_cooldown_seconds: int = 300
+    slack_webhook_url: str = ""
+    discord_webhook_url: str = ""
     triage_model: str = "gemini-3.5-flash-lite"
     reasoning_model: str = "gemini-4-hydrogen"
     fallback_model: str = "gemini-3.5-flash-lite"
@@ -43,6 +45,8 @@ def get_settings() -> Settings:
         agent_api_key=os.getenv("AGENT_API_KEY", ""),
         incident_db_path=os.getenv("INCIDENT_DB_PATH", "data/incidents.db"),
         dedup_cooldown_seconds=max(0, int(os.getenv("DEDUP_COOLDOWN_SECONDS", "300"))),
+        slack_webhook_url=os.getenv("SLACK_WEBHOOK_URL", ""),
+        discord_webhook_url=os.getenv("DISCORD_WEBHOOK_URL", ""),
         triage_model=os.getenv("TRIAGE_MODEL", "gemini-3.5-flash-lite"),
         reasoning_model=os.getenv("REASONING_MODEL", "gemini-4-hydrogen"),
         fallback_model=os.getenv("FALLBACK_MODEL", "gemini-3.5-flash-lite"),

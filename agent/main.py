@@ -17,6 +17,7 @@ from agent.config import get_settings
 from agent.demo_client import DemoGenAIClient
 from agent.events import event_bus
 from agent.gitops import approve_and_merge_pr, create_rollback_pr
+from agent.notifications import notify_incident_event
 from agent.orchestrator import GitOpsOrchestrator
 from agent.schemas import (
     AlertmanagerAlert,
@@ -28,6 +29,7 @@ from agent.schemas import (
     PipelineResult,
     validate_k8s_identifier,
 )
+from agent.security import redact_secrets as _redact_secrets
 from agent.store import IncidentStore
 from agent.tools import verify_deployment_recovery
 
@@ -36,19 +38,6 @@ logger = logging.getLogger("gitops-agent")
 
 _store: IncidentStore | None = None
 _store_db_path: str | None = None
-
-_SECRET_REDACTION_PATTERNS = (
-    re.compile(r"(Bearer\s+)[A-Za-z0-9._\-]+", re.IGNORECASE),
-    re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+|AIza[0-9A-Za-z\-_]+)\b"),
-)
-
-
-def _redact_secrets(text: str) -> str:
-    """Mask common API keys and bearer tokens before logging or emitting SSE errors."""
-    redacted = text
-    for pattern in _SECRET_REDACTION_PATTERNS:
-        redacted = pattern.sub(lambda m: f"{m.group(1)[:6]}***REDACTED***", redacted)
-    return redacted
 
 
 def get_store() -> IncidentStore:
@@ -148,6 +137,20 @@ def _execute_or_dedup(alert: AlertPayload, *, allow_dedup: bool = True) -> Pipel
     orchestrator = get_orchestrator()
     result = orchestrator.run(alert)
     store.save(result)
+    if result.status != "ignored":
+        summary_text = (
+            result.remediation.root_cause
+            if result.remediation
+            else (result.investigation_summary or result.triage.reason)
+        )
+        notify_incident_event(
+            title=f"[{result.triage.priority}] {alert.alert_name}",
+            incident_id=result.incident_id,
+            target=f"{alert.namespace}/{alert.deployment}",
+            status=result.status,
+            summary=summary_text,
+            pr_url=result.pr_url,
+        )
     return result
 
 
@@ -185,6 +188,13 @@ def _run_post_merge_verification(
     status = "healthy" if verification.get("healthy") else "regressed"
     get_store().update_lifecycle(incident_id, verification_status=status)
     event_bus.publish_sync("verification_complete", incident_id, verification)
+    notify_incident_event(
+        title=f"Post-Merge Verification: {status.upper()}",
+        incident_id=incident_id,
+        target=f"{namespace}/{deployment}",
+        status=status,
+        summary=str(verification.get("message", "")),
+    )
     return verification
 
 
@@ -477,6 +487,14 @@ def rollback_incident_pr(incident_id: str, request: Request) -> dict:
 
     store.update_lifecycle(safe_id, rollback_pr_url=rb_result.get("rollback_pr_url"))
     event_bus.publish_sync("rollback_pr_created", safe_id, rb_result)
+    notify_incident_event(
+        title="GitOps Rollback PR Opened",
+        incident_id=safe_id,
+        target=f"{incident.namespace or 'production'}/{incident.deployment or 'checkout-service'}",
+        status="rollback_pr_opened",
+        summary=str(rb_result.get("message", "")),
+        pr_url=rb_result.get("rollback_pr_url"),
+    )
     return rb_result
 
 
