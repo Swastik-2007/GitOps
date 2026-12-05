@@ -1,7 +1,18 @@
 """Pydantic v2 schemas for the GitOps Self-Healing Cluster Assistant."""
 
+import re
 from typing import Any, Literal
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+_K8S_IDENT_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$")
+
+
+def validate_k8s_identifier(value: str, field_name: str) -> str:
+    """Reject empty, oversized, or path/shell-injection characters in K8s identifiers."""
+    cleaned = value.strip()
+    if not _K8S_IDENT_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid {field_name}: must match ^[a-zA-Z0-9][a-zA-Z0-9._-]{{0,127}}$")
+    return cleaned
 
 
 class AlertPayload(BaseModel):
@@ -19,6 +30,11 @@ class AlertPayload(BaseModel):
         description="Optional base64-encoded PNG of the Grafana memory/CPU dashboard",
     )
     summary: str | None = Field(default=None, description="Optional alert summary text")
+
+    @field_validator("incident_id", "namespace", "pod_name", "deployment", "alert_name")
+    @classmethod
+    def _check_k8s_identifiers(cls, value: str, info: Any) -> str:
+        return validate_k8s_identifier(value, info.field_name)
 
 
 class TriageResult(BaseModel):
@@ -67,6 +83,50 @@ class ToolCallRecord(BaseModel):
     result_preview: str
 
 
+class PolicyReport(BaseModel):
+    """Structured result from Kubernetes security and blast-radius policy guardrails."""
+
+    passed: bool
+    checked_rules: list[str] = Field(default_factory=list)
+    violations: list[str] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class AlertmanagerAlert(BaseModel):
+    """Single alert item inside a standard Prometheus Alertmanager webhook."""
+
+    status: Literal["firing", "resolved"] = "firing"
+    labels: dict[str, str] = Field(default_factory=dict)
+    annotations: dict[str, str] = Field(default_factory=dict)
+    startsAt: str = ""
+    endsAt: str = ""
+    generatorURL: str = ""
+    fingerprint: str = ""
+
+
+class AlertmanagerWebhookPayload(BaseModel):
+    """Standard Prometheus Alertmanager v4 webhook payload."""
+
+    version: str = "4"
+    groupKey: str = ""
+    status: Literal["firing", "resolved"] = "firing"
+    receiver: str = ""
+    groupLabels: dict[str, str] = Field(default_factory=dict)
+    commonLabels: dict[str, str] = Field(default_factory=dict)
+    commonAnnotations: dict[str, str] = Field(default_factory=dict)
+    externalURL: str = ""
+    alerts: list[AlertmanagerAlert] = Field(default_factory=list, max_length=20)
+
+
+class AlertmanagerWebhookResponse(BaseModel):
+    """Response returned by POST /api/v1/webhooks/alertmanager."""
+
+    received: int
+    processed: int
+    ignored_resolved: int
+    results: list["PipelineResult"] = Field(default_factory=list)
+
+
 class PipelineResult(BaseModel):
     """Full end-to-end response from POST /api/v1/alerts."""
 
@@ -77,6 +137,7 @@ class PipelineResult(BaseModel):
     thinking_summaries: list[str] = Field(default_factory=list)
     tool_calls: list[ToolCallRecord] = Field(default_factory=list)
     remediation: RemediationPlan | None = None
+    policy_report: PolicyReport | None = None
     pr_url: str | None = None
     pr_branch: str | None = None
     dry_run: bool = True

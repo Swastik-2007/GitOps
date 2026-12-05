@@ -10,56 +10,77 @@ from pathlib import Path
 from typing import Any
 
 import httpx
-import yaml
 
 from agent.config import get_settings
-from agent.schemas import RemediationPlan
+from agent.policy import evaluate_k8s_policy, validate_target_path
+from agent.schemas import PolicyReport, RemediationPlan
 
 logger = logging.getLogger(__name__)
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
-def validate_yaml_patch(yaml_patch: str, target_file: str) -> tuple[bool, str]:
-    """Validate that target_file is safely inside k8s/ and yaml_patch is valid YAML."""
-    clean_path = target_file.lstrip("/").replace("\\", "/")
-    if ".." in clean_path or not clean_path.startswith("k8s/"):
-        return False, f"Unsafe target_file '{target_file}': must be inside k8s/"
-
-    try:
-        parsed = yaml.safe_load(yaml_patch)
-    except yaml.YAMLError as exc:
-        return False, f"Invalid YAML syntax: {exc}"
-
-    if not isinstance(parsed, dict):
-        return False, "YAML patch must deserialize to a mapping/object"
-
-    return True, "Valid Kubernetes YAML"
+def _read_existing_manifest(target_file: str) -> str:
+    """Safely read existing k8s manifest from disk for baseline blast-radius comparison."""
+    ok, _, clean_path = validate_target_path(target_file)
+    if not ok:
+        return ""
+    candidate = (REPO_ROOT / clean_path).resolve()
+    if candidate.exists() and candidate.is_file():
+        return candidate.read_text(encoding="utf-8")
+    return ""
 
 
-def create_gitops_pr(plan: RemediationPlan, incident_id: str, dry_run: bool | None = None) -> dict[str, Any]:
-    """Validate YAML patch and open a GitHub PR (or simulate in DRY_RUN mode)."""
+def validate_yaml_patch(
+    yaml_patch: str, target_file: str, before_yaml: str | None = None
+) -> tuple[bool, str]:
+    """Validate target_file safety, YAML syntax, security context, and resource bounds."""
+    baseline = _read_existing_manifest(target_file) if before_yaml is None else before_yaml
+    report = evaluate_k8s_policy(yaml_patch, target_file, before_yaml=baseline)
+    if not report.passed:
+        return False, "; ".join(report.violations)
+    return True, "Valid Kubernetes YAML (policy checks passed)"
+
+
+def validate_yaml_patch_report(
+    yaml_patch: str, target_file: str, before_yaml: str | None = None
+) -> PolicyReport:
+    """Return full structured PolicyReport for a candidate Kubernetes YAML patch."""
+    baseline = _read_existing_manifest(target_file) if before_yaml is None else before_yaml
+    return evaluate_k8s_policy(yaml_patch, target_file, before_yaml=baseline)
+
+
+def create_gitops_pr(
+    plan: RemediationPlan,
+    incident_id: str,
+    dry_run: bool | None = None,
+    before_yaml: str | None = None,
+) -> dict[str, Any]:
+    """Validate YAML patch against policy guardrails and open a GitHub PR (or simulate in DRY_RUN)."""
     settings = get_settings()
     is_dry_run = settings.dry_run if dry_run is None else dry_run
 
-    valid, msg = validate_yaml_patch(plan.yaml_patch, plan.target_file)
-    if not valid:
+    report = validate_yaml_patch_report(plan.yaml_patch, plan.target_file, before_yaml=before_yaml)
+    if not report.passed:
         return {
             "success": False,
-            "error": msg,
+            "error": "; ".join(report.violations),
+            "policy_report": report.model_dump(),
             "dry_run": is_dry_run,
             "pr_url": None,
             "branch": None,
         }
 
+    _, _, clean_target = validate_target_path(plan.target_file)
     branch_name = f"gitops-fix/{incident_id.lower()}"
     if is_dry_run or not settings.github_token:
         return {
             "success": True,
             "dry_run": True,
-            "validation": msg,
+            "validation": "Valid Kubernetes YAML (policy checks passed)",
+            "policy_report": report.model_dump(),
             "branch": branch_name,
             "pr_url": f"https://github.com/{settings.github_repo}/pull/dry-run-{incident_id}",
-            "title": f"[GitOps Auto-Heal] {plan.action_type} for {plan.target_file} ({incident_id})",
+            "title": f"[GitOps Auto-Heal] {plan.action_type} for {clean_target} ({incident_id})",
         }
 
     # Live GitHub REST API PR creation
@@ -83,7 +104,7 @@ def create_gitops_pr(plan: RemediationPlan, incident_id: str, dry_run: bool | No
             create_ref.raise_for_status()
 
         file_resp = client.get(
-            f"{base_api}/contents/{plan.target_file}",
+            f"{base_api}/contents/{clean_target}",
             params={"ref": branch_name},
         )
         file_sha = file_resp.json().get("sha") if file_resp.status_code == 200 else None
@@ -96,7 +117,7 @@ def create_gitops_pr(plan: RemediationPlan, incident_id: str, dry_run: bool | No
         if file_sha:
             commit_payload["sha"] = file_sha
 
-        put_resp = client.put(f"{base_api}/contents/{plan.target_file}", json=commit_payload)
+        put_resp = client.put(f"{base_api}/contents/{clean_target}", json=commit_payload)
         put_resp.raise_for_status()
 
         pr_resp = client.post(
@@ -121,7 +142,8 @@ def create_gitops_pr(plan: RemediationPlan, incident_id: str, dry_run: bool | No
     return {
         "success": True,
         "dry_run": False,
-        "validation": msg,
+        "validation": "Valid Kubernetes YAML (policy checks passed)",
+        "policy_report": report.model_dump(),
         "branch": branch_name,
         "pr_url": pr_data.get("html_url"),
         "title": pr_data.get("title"),

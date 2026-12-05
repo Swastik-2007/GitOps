@@ -1,12 +1,14 @@
 """FastAPI entrypoint for the GitOps Self-Healing Cluster Assistant."""
 
 import asyncio
+import hmac
 import logging
+import re
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
 
@@ -15,7 +17,13 @@ from agent.demo_client import DemoGenAIClient
 from agent.events import event_bus
 from agent.gitops import approve_and_merge_pr
 from agent.orchestrator import GitOpsOrchestrator
-from agent.schemas import AlertPayload, PipelineResult
+from agent.schemas import (
+    AlertmanagerAlert,
+    AlertmanagerWebhookPayload,
+    AlertmanagerWebhookResponse,
+    AlertPayload,
+    PipelineResult,
+)
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("gitops-agent")
@@ -90,6 +98,64 @@ async def stream_events() -> StreamingResponse:
     )
 
 
+def _verify_alertmanager_secret(request: Request) -> None:
+    """Verify optional Alertmanager webhook secret via constant-time comparison."""
+    secret = get_settings().alertmanager_webhook_secret
+    if not secret:
+        return
+
+    header_secret = request.headers.get("X-Alertmanager-Secret", "")
+    auth_header = request.headers.get("Authorization", "")
+    bearer_secret = auth_header[7:].strip() if auth_header.lower().startswith("bearer ") else ""
+
+    provided = header_secret or bearer_secret
+    if not provided or not hmac.compare_digest(provided, secret):
+        raise HTTPException(status_code=401, detail="Invalid or missing Alertmanager webhook secret")
+
+
+def _derive_deployment_name(labels: dict[str, str], pod_name: str) -> str:
+    """Derive Kubernetes Deployment name from labels or standard Pod name suffixes."""
+    for key in ("deployment", "app", "app_kubernetes_io_name"):
+        if labels.get(key):
+            return labels[key]
+    parts = pod_name.rsplit("-", 2)
+    if len(parts) == 3 and len(parts[2]) >= 4:
+        return parts[0]
+    return pod_name
+
+
+def _alertmanager_to_alert_payload(
+    item: AlertmanagerAlert,
+    common_labels: dict[str, str],
+    common_annotations: dict[str, str],
+) -> AlertPayload:
+    """Translate a Prometheus Alertmanager alert item into a validated AlertPayload."""
+    labels = {**common_labels, **item.labels}
+    annotations = {**common_annotations, **item.annotations}
+
+    pod_name = labels.get("pod") or labels.get("pod_name") or labels.get("deployment") or "unknown-pod"
+    deployment = _derive_deployment_name(labels, pod_name)
+    namespace = labels.get("namespace", "default")
+    alert_name = labels.get("alertname") or labels.get("alert_name") or "UnknownAlert"
+    severity = labels.get("severity", "warning")
+    timestamp = item.startsAt or datetime.now(timezone.utc).isoformat()
+    summary = annotations.get("summary") or annotations.get("description")
+
+    fp = re.sub(r"[^a-zA-Z0-9_-]", "", item.fingerprint or "")
+    incident_id = f"INC-AM-{fp[:10].upper()}" if fp else f"INC-AM-{uuid.uuid4().hex[:8].upper()}"
+
+    return AlertPayload(
+        incident_id=incident_id,
+        namespace=namespace,
+        pod_name=pod_name,
+        deployment=deployment,
+        alert_name=alert_name,
+        severity=severity,
+        timestamp=timestamp,
+        summary=summary,
+    )
+
+
 @app.post("/api/v1/alerts", response_model=PipelineResult)
 def receive_alert(alert: AlertPayload) -> PipelineResult:
     """Receive Alertmanager webhook JSON and execute the 4-step Gemini workflow."""
@@ -97,6 +163,44 @@ def receive_alert(alert: AlertPayload) -> PipelineResult:
     result = orchestrator.run(alert)
     _incidents.insert(0, result)
     return result
+
+
+@app.post("/api/v1/webhooks/alertmanager", response_model=AlertmanagerWebhookResponse)
+def receive_alertmanager_webhook(
+    payload: AlertmanagerWebhookPayload, request: Request
+) -> AlertmanagerWebhookResponse:
+    """Receive native Prometheus Alertmanager v4 webhook JSON and process firing alerts."""
+    _verify_alertmanager_secret(request)
+
+    firing_payloads: list[AlertPayload] = []
+    ignored_resolved = 0
+    for item in payload.alerts:
+        if item.status == "resolved":
+            ignored_resolved += 1
+            continue
+        try:
+            firing_payloads.append(
+                _alertmanager_to_alert_payload(
+                    item, payload.commonLabels, payload.commonAnnotations
+                )
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    results: list[PipelineResult] = []
+    if firing_payloads:
+        orchestrator = get_orchestrator()
+        for alert_payload in firing_payloads:
+            result = orchestrator.run(alert_payload)
+            _incidents.insert(0, result)
+            results.append(result)
+
+    return AlertmanagerWebhookResponse(
+        received=len(payload.alerts),
+        processed=len(results),
+        ignored_resolved=ignored_resolved,
+        results=results,
+    )
 
 
 @app.post("/api/v1/simulate-oom")

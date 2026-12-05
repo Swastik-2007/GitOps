@@ -46,5 +46,5 @@ stringData:
     receivers:
       - name: 'gitops-gemini-agent'
         webhook_configs:
-          - url: 'http://host.docker.internal:8000/api/v1/alerts'
+          - url: 'http://host.docker.internal:8000/api/v1/webhooks/alertmanager'
             send_resolved: false

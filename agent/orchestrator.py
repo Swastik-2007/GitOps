@@ -13,10 +13,11 @@ from google.genai import types
 
 from agent.config import get_settings
 from agent.events import event_bus
-from agent.gitops import create_gitops_pr
+from agent.gitops import create_gitops_pr, validate_yaml_patch_report
 from agent.schemas import (
     AlertPayload,
     PipelineResult,
+    PolicyReport,
     RemediationPlan,
     ToolCallRecord,
     TriageResult,
@@ -411,12 +412,16 @@ class GitOpsOrchestrator:
 
         before_yaml = _read_before_yaml(remediation.target_file)
         unified_diff = _compute_unified_diff(before_yaml, remediation.yaml_patch, remediation.target_file)
+        policy_report = validate_yaml_patch_report(
+            remediation.yaml_patch, remediation.target_file, before_yaml=before_yaml
+        )
         event_bus.publish_sync(
             "remediation_ready",
             alert.incident_id,
             {
                 "model": active_reasoning_model,
                 "plan": remediation.model_dump(),
+                "policy_report": policy_report.model_dump(),
                 "before_yaml": before_yaml,
                 "after_yaml": remediation.yaml_patch,
                 "unified_diff": unified_diff,
@@ -425,12 +430,22 @@ class GitOpsOrchestrator:
 
         # --- Step 4: GitOps PR Engine ---
         t_step4 = time.perf_counter()
-        pr_result = create_gitops_pr(remediation, alert.incident_id, dry_run=self.settings.dry_run)
+        pr_result = create_gitops_pr(
+            remediation,
+            alert.incident_id,
+            dry_run=self.settings.dry_run,
+            before_yaml=before_yaml,
+        )
         telemetry["latencies_ms"]["gitops_pr"] = round((time.perf_counter() - t_step4) * 1000, 1)
         telemetry["latencies_ms"]["total"] = round((time.perf_counter() - t0) * 1000, 1)
 
         if not pr_result.get("success"):
             status = "failed"
+            event_bus.publish_sync(
+                "pipeline_error",
+                alert.incident_id,
+                {"error": pr_result.get("error", "Policy validation failed")},
+            )
         elif pr_result.get("dry_run"):
             status = "dry_run_validated"
         else:
@@ -444,6 +459,7 @@ class GitOpsOrchestrator:
                 "branch": pr_result.get("branch"),
                 "pr_url": pr_result.get("pr_url"),
                 "dry_run": bool(pr_result.get("dry_run", True)),
+                "policy_passed": policy_report.passed,
                 "total_latency_ms": telemetry["latencies_ms"]["total"],
             },
         )
@@ -456,6 +472,7 @@ class GitOpsOrchestrator:
             thinking_summaries=thinking_summaries,
             tool_calls=tool_calls,
             remediation=remediation,
+            policy_report=policy_report,
             pr_url=pr_result.get("pr_url"),
             pr_branch=pr_result.get("branch"),
             dry_run=bool(pr_result.get("dry_run", True)),
