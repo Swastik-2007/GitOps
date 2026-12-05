@@ -150,6 +150,16 @@ class IncidentChatRequest(BaseModel):
 
     question: str = Field(..., min_length=1, max_length=1000)
 
+    @field_validator("question")
+    @classmethod
+    def _clean_question(cls, value: str) -> str:
+        if "\x00" in value:
+            raise ValueError("question must not contain null bytes")
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("question must not be blank")
+        return cleaned
+
 
 class IncidentChatResponse(BaseModel):
     """Answer returned by POST /api/v1/incidents/{incident_id}/chat."""

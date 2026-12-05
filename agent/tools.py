@@ -297,7 +297,7 @@ def get_git_commit_diff(commit_sha: str) -> dict[str, Any]:
 
     try:
         proc = subprocess.run(
-            ["git", "show", "--stat", "--patch", clean_sha, "--", "k8s/"],
+            ["git", "show", "--no-ext-diff", "--no-textconv", "--stat", "--patch", clean_sha, "--", "k8s/"],
             cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,

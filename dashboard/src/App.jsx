@@ -373,7 +373,7 @@ export default function App() {
     if (!incidentId) return
     setIsApproving(true)
     try {
-      await fetch(`${API_BASE}/api/v1/incidents/${incidentId}/approve`, {
+      await fetch(`${API_BASE}/api/v1/incidents/${encodeURIComponent(incidentId)}/approve`, {
         method: 'POST',
       })
     } catch (err) {
@@ -386,7 +386,7 @@ export default function App() {
     if (!incidentId) return
     setIsRollingBack(true)
     try {
-      const resp = await fetch(`${API_BASE}/api/v1/incidents/${incidentId}/rollback`, {
+      const resp = await fetch(`${API_BASE}/api/v1/incidents/${encodeURIComponent(incidentId)}/rollback`, {
         method: 'POST',
       })
       if (!resp.ok) {
@@ -406,7 +406,7 @@ export default function App() {
     setChatHistory((prev) => [...prev, { role: 'user', text: trimmed }])
     setChatQuestion('')
     try {
-      const resp = await fetch(`${API_BASE}/api/v1/incidents/${incidentId}/chat`, {
+      const resp = await fetch(`${API_BASE}/api/v1/incidents/${encodeURIComponent(incidentId)}/chat`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ question: trimmed }),

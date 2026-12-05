@@ -501,12 +501,14 @@ def chat_about_incident(
         logger.exception("Follow-up chat failed for %s", safe_id)
         raise HTTPException(status_code=502, detail=_redact_secrets(str(exc))) from exc
 
+    reply["answer"] = _redact_secrets(str(reply.get("answer", "")))
     return IncidentChatResponse(**reply)
 
 
 @app.get("/api/v1/incidents/{incident_id}", response_model=PipelineResult)
-def get_incident(incident_id: str) -> PipelineResult:
+def get_incident(incident_id: str, request: Request) -> PipelineResult:
     """Return a single persisted incident by ID."""
+    _verify_agent_api_key(request)
     try:
         safe_id = validate_k8s_identifier(incident_id, "incident_id")
     except ValueError as exc:
@@ -519,6 +521,7 @@ def get_incident(incident_id: str) -> PipelineResult:
 
 
 @app.get("/api/v1/incidents", response_model=list[PipelineResult])
-def list_incidents() -> list[PipelineResult]:
+def list_incidents(request: Request) -> list[PipelineResult]:
     """Return persisted incidents (most recent first)."""
+    _verify_agent_api_key(request)
     return get_store().list_recent(limit=200)

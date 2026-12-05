@@ -71,8 +71,10 @@ def test_incident_followup_chat_and_p2_security_guards():
         # Invalid scenario rejected with 422
         assert client.post("/api/v1/simulate?scenario=evil_drop").status_code == 422
 
-        # Empty or oversized question rejected with 422
+        # Empty, whitespace-only, null-byte, or oversized question rejected with 422
         assert client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": ""}).status_code == 422
+        assert client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": "   "}).status_code == 422
+        assert client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": "hi\x00there"}).status_code == 422
         assert client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": "x" * 1001}).status_code == 422
 
     # Invalid commit SHA / injection blocked in get_git_commit_diff
@@ -98,11 +100,27 @@ def test_incident_followup_chat_and_p2_security_guards():
     )
     with patch("agent.main.get_settings", return_value=api_protected):
         assert client.post("/api/v1/simulate?scenario=crashloop").status_code == 401
+        assert client.get("/api/v1/incidents").status_code == 401
+        assert client.get(f"/api/v1/incidents/{inc_id}").status_code == 401
         assert client.post(
             f"/api/v1/incidents/{inc_id}/chat", json={"question": "status?"}
         ).status_code == 401
 
-    # Secret redaction if downstream chat raises API key in error string
+    # Secret redaction if LLM answer or error leaks token patterns
+    with patch(
+        "agent.orchestrator.GitOpsOrchestrator.ask_followup",
+        return_value={
+            "incident_id": inc_id,
+            "model": "gemini-4-hydrogen",
+            "interaction_id": "c1",
+            "answer": "Token leaked: github_pat_SECRET123",
+        },
+    ):
+        r_ans = client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": "test?"})
+        assert r_ans.status_code == 200
+        assert "github_pat_SECRET123" not in r_ans.json()["answer"]
+        assert "***REDACTED***" in r_ans.json()["answer"]
+
     with patch("agent.orchestrator.GitOpsOrchestrator.ask_followup", side_effect=RuntimeError("Bearer tok123 AIzaSyFakeKey999")):
         r_err = client.post(f"/api/v1/incidents/{inc_id}/chat", json={"question": "test?"})
         assert r_err.status_code == 502
