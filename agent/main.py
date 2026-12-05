@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from typing import Literal
 
 from agent.config import get_settings
 from agent.demo_client import DemoGenAIClient
@@ -22,6 +23,8 @@ from agent.schemas import (
     AlertmanagerWebhookPayload,
     AlertmanagerWebhookResponse,
     AlertPayload,
+    IncidentChatRequest,
+    IncidentChatResponse,
     PipelineResult,
     validate_k8s_identifier,
 )
@@ -317,22 +320,40 @@ def receive_alertmanager_webhook(
     )
 
 
-@app.post("/api/v1/simulate-oom")
-def simulate_oom(background_tasks: BackgroundTasks, request: Request) -> dict[str, str]:
-    """Trigger a synthetic PodOOMKilled alert into the pipeline asynchronously."""
+_SCENARIO_MAP = {
+    "oom": ("INC-OOM", "checkout-service-7d9f-abc", "PodOOMKilled"),
+    "crashloop": ("INC-CRASH", "checkout-service-crashloop-91a", "CrashLoopBackOff"),
+    "high_5xx": ("INC-5XX", "checkout-service-5xx-44b", "HighErrorRate5xx"),
+}
+
+
+@app.post("/api/v1/simulate")
+def simulate_scenario(
+    background_tasks: BackgroundTasks,
+    request: Request,
+    scenario: Literal["oom", "crashloop", "high_5xx"] = "oom",
+) -> dict[str, str]:
+    """Trigger a synthetic OOMKilled, CrashLoopBackOff, or HighErrorRate5xx incident."""
     _verify_agent_api_key(request)
-    incident_id = f"INC-OOM-{uuid.uuid4().hex[:6].upper()}"
+    prefix, pod_name, alert_name = _SCENARIO_MAP[scenario]
+    incident_id = f"{prefix}-{uuid.uuid4().hex[:6].upper()}"
     alert = AlertPayload(
         incident_id=incident_id,
         namespace="production",
-        pod_name="checkout-service-7d9f-abc",
+        pod_name=pod_name,
         deployment="checkout-service",
-        alert_name="PodOOMKilled",
+        alert_name=alert_name,
         severity="critical",
         timestamp=datetime.now(timezone.utc).isoformat(),
     )
     background_tasks.add_task(_run_pipeline_task, alert, allow_dedup=False)
-    return {"incident_id": incident_id, "status": "queued"}
+    return {"incident_id": incident_id, "scenario": scenario, "status": "queued"}
+
+
+@app.post("/api/v1/simulate-oom")
+def simulate_oom(background_tasks: BackgroundTasks, request: Request) -> dict[str, str]:
+    """Trigger a synthetic PodOOMKilled alert into the pipeline asynchronously."""
+    return simulate_scenario(background_tasks, request, scenario="oom")
 
 
 @app.post("/api/v1/incidents/{incident_id}/approve")
@@ -457,6 +478,44 @@ def rollback_incident_pr(incident_id: str, request: Request) -> dict:
     store.update_lifecycle(safe_id, rollback_pr_url=rb_result.get("rollback_pr_url"))
     event_bus.publish_sync("rollback_pr_created", safe_id, rb_result)
     return rb_result
+
+
+@app.post("/api/v1/incidents/{incident_id}/chat", response_model=IncidentChatResponse)
+def chat_about_incident(
+    incident_id: str, body: IncidentChatRequest, request: Request
+) -> IncidentChatResponse:
+    """Ask a read-only follow-up SRE question grounded in an existing incident."""
+    _verify_agent_api_key(request)
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    incident = get_store().get(safe_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
+
+    try:
+        reply = get_orchestrator().ask_followup(incident, body.question)
+    except Exception as exc:
+        logger.exception("Follow-up chat failed for %s", safe_id)
+        raise HTTPException(status_code=502, detail=_redact_secrets(str(exc))) from exc
+
+    return IncidentChatResponse(**reply)
+
+
+@app.get("/api/v1/incidents/{incident_id}", response_model=PipelineResult)
+def get_incident(incident_id: str) -> PipelineResult:
+    """Return a single persisted incident by ID."""
+    try:
+        safe_id = validate_k8s_identifier(incident_id, "incident_id")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    incident = get_store().get(safe_id)
+    if incident is None:
+        raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
+    return incident
 
 
 @app.get("/api/v1/incidents", response_model=list[PipelineResult])
