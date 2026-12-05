@@ -13,6 +13,8 @@ from agent.schemas import PipelineResult
 class IncidentStore:
     """Thread-safe SQLite store for processed incidents and deduplication lookups."""
 
+    MAX_STORED_INCIDENTS = 1000
+
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
         self._is_memory = str(db_path) == ":memory:"
@@ -93,6 +95,18 @@ class IncidentStore:
                     ts,
                     payload_json,
                 ),
+            )
+            # Prune oldest rows beyond MAX_STORED_INCIDENTS to prevent disk-exhaustion DoS
+            conn.execute(
+                """
+                DELETE FROM incidents
+                WHERE incident_id NOT IN (
+                    SELECT incident_id FROM incidents
+                    ORDER BY created_at_epoch DESC, rowid DESC
+                    LIMIT ?
+                )
+                """,
+                (self.MAX_STORED_INCIDENTS,),
             )
             conn.commit()
 

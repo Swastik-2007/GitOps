@@ -170,7 +170,8 @@ def verify_deployment_recovery(
     except ValueError as exc:
         return {"status": "regressed", "healthy": False, "error": str(exc)}
 
-    if simulate_regression:
+    settings = get_settings()
+    if simulate_regression and settings.k8s_mock_mode:
         return {
             "status": "regressed",
             "healthy": False,
@@ -182,7 +183,6 @@ def verify_deployment_recovery(
             "message": f"Post-merge check detected OOM regression in {safe_ns}/{safe_dep} (3 restarts).",
         }
 
-    settings = get_settings()
     if not settings.k8s_mock_mode:
         try:
             rollout = subprocess.run(

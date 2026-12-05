@@ -353,12 +353,17 @@ def approve_incident_pr(
     incident = store.get(safe_id)
     if incident is None:
         raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
-    if incident.status in ("failed", "ignored") or (
+    if incident.status in ("failed", "ignored", "deduplicated") or (
         incident.policy_report is not None and not incident.policy_report.passed
     ):
         raise HTTPException(
             status_code=409,
-            detail=f"Cannot approve incident {safe_id}: policy validation failed or ignored",
+            detail=f"Cannot approve incident {safe_id}: status '{incident.status}' is not eligible",
+        )
+    if incident.merged:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Incident {safe_id} PR has already been merged",
         )
 
     merge_result = approve_and_merge_pr(
@@ -368,7 +373,10 @@ def approve_incident_pr(
         dry_run=incident.dry_run,
     )
     if not merge_result.get("success"):
-        raise HTTPException(status_code=502, detail=merge_result.get("error", "Merge failed"))
+        raise HTTPException(
+            status_code=502,
+            detail=_redact_secrets(str(merge_result.get("error", "Merge failed"))),
+        )
 
     store.update_lifecycle(safe_id, merged=True, verification_status="verifying")
     event_bus.publish_sync("pr_approved", safe_id, merge_result)
@@ -423,8 +431,16 @@ def rollback_incident_pr(incident_id: str, request: Request) -> dict:
     incident = store.get(safe_id)
     if incident is None:
         raise HTTPException(status_code=404, detail=f"Incident {safe_id} not found")
-    if incident.remediation is None:
-        raise HTTPException(status_code=409, detail=f"Incident {safe_id} has no remediation to roll back")
+    if incident.status in ("failed", "ignored", "deduplicated") or incident.remediation is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Incident {safe_id} has no eligible remediation to roll back",
+        )
+    if incident.rollback_pr_url:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Rollback PR already opened for incident {safe_id}",
+        )
 
     rb_result = create_rollback_pr(
         incident_id=safe_id,
@@ -433,7 +449,10 @@ def rollback_incident_pr(incident_id: str, request: Request) -> dict:
         dry_run=incident.dry_run,
     )
     if not rb_result.get("success"):
-        raise HTTPException(status_code=400, detail=rb_result.get("error", "Rollback failed"))
+        raise HTTPException(
+            status_code=400,
+            detail=_redact_secrets(str(rb_result.get("error", "Rollback failed"))),
+        )
 
     store.update_lifecycle(safe_id, rollback_pr_url=rb_result.get("rollback_pr_url"))
     event_bus.publish_sync("rollback_pr_created", safe_id, rb_result)

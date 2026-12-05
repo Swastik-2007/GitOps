@@ -211,3 +211,72 @@ def test_p1_security_sha_injection_sql_injection_and_auth():
     with patch("agent.main.get_settings", return_value=api_protected):
         assert client.post("/api/v1/incidents/INC-X/verify").status_code == 401
         assert client.post("/api/v1/incidents/INC-X/rollback").status_code == 401
+
+
+def test_p1_replay_lockout_live_regression_block_and_store_pruning(tmp_path):
+    # 1. Double-approve, duplicate-rollback, and deduplicated-approve all return 409
+    with patch("agent.main.get_orchestrator", return_value=GitOpsOrchestrator(client=DemoGenAIClient())):
+        client = TestClient(app)
+        base_payload = {
+            "incident_id": "INC-RPL-1",
+            "namespace": "production",
+            "pod_name": "checkout-service-1",
+            "deployment": "checkout-service",
+            "alert_name": "PodOOMKilled",
+            "severity": "critical",
+            "timestamp": "2026-12-05T11:55:00Z",
+        }
+        assert client.post("/api/v1/alerts", json=base_payload).status_code == 200
+
+        # Deduplicated incident cannot be approved or rolled back directly
+        dup_payload = {**base_payload, "incident_id": "INC-RPL-DUP"}
+        assert client.post("/api/v1/alerts", json=dup_payload).json()["status"] == "deduplicated"
+        assert client.post("/api/v1/incidents/INC-RPL-DUP/approve").status_code == 409
+        assert client.post("/api/v1/incidents/INC-RPL-DUP/rollback").status_code == 409
+
+        # First approve succeeds, second approve returns 409 (replay protection)
+        assert client.post("/api/v1/incidents/INC-RPL-1/approve").status_code == 200
+        assert client.post("/api/v1/incidents/INC-RPL-1/approve").status_code == 409
+
+        # First rollback succeeds, second rollback returns 409 (PR spam protection)
+        assert client.post("/api/v1/incidents/INC-RPL-1/rollback").status_code == 200
+        assert client.post("/api/v1/incidents/INC-RPL-1/rollback").status_code == 409
+
+    # 2. simulate_regression=True cannot spoof regressed status when K8S_MOCK_MODE=false
+    live_settings = Settings(
+        gemini_api_key="",
+        github_token="",
+        github_repo="Swastik-2007/GitOps",
+        github_base_branch="main",
+        grafana_url="http://localhost:3000",
+        grafana_api_key="",
+        dry_run=True,
+        k8s_mock_mode=False,
+    )
+    with patch("agent.tools.get_settings", return_value=live_settings), patch(
+        "agent.tools.subprocess.run", side_effect=FileNotFoundError("no kubectl")
+    ):
+        res = verify_deployment_recovery("production", "checkout-service", simulate_regression=True)
+        assert res["source"] != "simulation"
+
+    # 3. IncidentStore enforces MAX_STORED_INCIDENTS row cap
+    capped_store = IncidentStore(tmp_path / "capped.db")
+    capped_store.MAX_STORED_INCIDENTS = 3
+    triage = TriageResult(should_escalate=False, priority="IGNORE", category="Test", reason="Test")
+    from agent.schemas import PipelineResult
+
+    for idx in range(5):
+        capped_store.save(
+            PipelineResult(
+                incident_id=f"INC-CAP-{idx}",
+                status="ignored",
+                triage=triage,
+                namespace="production",
+                deployment="checkout-service",
+                alert_name="PodOOMKilled",
+            ),
+            created_at_epoch=1000.0 + idx,
+        )
+    kept = capped_store.list_recent(limit=20)
+    assert [i.incident_id for i in kept] == ["INC-CAP-4", "INC-CAP-3", "INC-CAP-2"]
+
