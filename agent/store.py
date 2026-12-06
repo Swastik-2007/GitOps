@@ -9,6 +9,8 @@ from typing import Iterator, Literal
 
 from agent.schemas import PipelineResult
 
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
 
 class IncidentStore:
     """Thread-safe SQLite store for processed incidents and deduplication lookups."""
@@ -16,8 +18,11 @@ class IncidentStore:
     MAX_STORED_INCIDENTS = 1000
 
     def __init__(self, db_path: str | Path) -> None:
-        self.db_path = Path(db_path)
+        raw_path = Path(db_path)
         self._is_memory = str(db_path) == ":memory:"
+        if not self._is_memory and not raw_path.is_absolute():
+            raw_path = REPO_ROOT / raw_path
+        self.db_path = raw_path
         self._mem_conn: sqlite3.Connection | None = None
         if not self._is_memory:
             self.db_path.parent.mkdir(parents=True, exist_ok=True)

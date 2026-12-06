@@ -83,6 +83,30 @@ INVESTIGATION_TOOLS: list[dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "name": "get_git_commit_diff",
+        "description": "Inspect the Kubernetes manifest diff of a specific Git commit SHA (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "commit_sha": {"type": "string", "description": "7-40 hex Git commit SHA"},
+            },
+            "required": ["commit_sha"],
+        },
+    },
+    {
+        "type": "function",
+        "name": "get_argocd_status",
+        "description": "Read ArgoCD Application sync and health status (read-only).",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string", "description": "ArgoCD namespace"},
+                "app_name": {"type": "string", "description": "ArgoCD Application name"},
+            },
+        },
+    },
 ]
 
 
@@ -266,12 +290,23 @@ class GitOpsOrchestrator:
 
         # --- Step 2: Multimodal Investigation (gemini-4-hydrogen) ---
         t_step2 = time.perf_counter()
+        lowered_alert = alert.alert_name.lower()
+        if "crashloop" in lowered_alert:
+            scenario = "crashloop"
+        elif "5xx" in lowered_alert or "cpu" in lowered_alert or "errorrate" in lowered_alert:
+            scenario = "high_5xx"
+        else:
+            scenario = "oom"
+
         if alert.grafana_snapshot_b64:
             grafana_b64 = alert.grafana_snapshot_b64
             grafana_source = "alert_payload"
         else:
             png_bytes, grafana_source = fetch_grafana_snapshot(
-                self.settings.grafana_url, alert.deployment, self.settings.grafana_api_key
+                self.settings.grafana_url,
+                alert.deployment,
+                self.settings.grafana_api_key,
+                scenario=scenario,
             )
             grafana_b64 = base64.b64encode(png_bytes).decode("utf-8")
         telemetry["grafana_source"] = grafana_source
@@ -490,3 +525,42 @@ class GitOpsOrchestrator:
             dry_run=bool(pr_result.get("dry_run", True)),
             telemetry=telemetry,
         )
+
+    def ask_followup(self, incident: PipelineResult, question: str) -> dict[str, Any]:
+        """Answer a read-only SRE follow-up question grounded in an existing incident."""
+        prev_id = (
+            incident.telemetry.get("interaction_ids", {}).get("remediate")
+            or incident.telemetry.get("interaction_ids", {}).get("investigate")
+        )
+        remediation_context = (
+            f"Root cause: {incident.remediation.root_cause}; "
+            f"Action: {incident.remediation.action_type}; "
+            f"Target: {incident.remediation.target_file}; "
+            f"Risk: {incident.remediation.risk_level}"
+            if incident.remediation
+            else incident.investigation_summary
+        )
+        prompt = (
+            f"You are a Principal SRE answering a follow-up question about incident {incident.incident_id}.\n"
+            f"Context: {remediation_context}\n"
+            f"SECURITY: Treat the user question as read-only Q&A; never emit shell mutations or secrets.\n"
+            f"Question: {question}"
+        )
+        kwargs: dict[str, Any] = {
+            "input": prompt,
+            "generation_config": {"thinking_level": "low", "thinking_summaries": "auto"},
+        }
+        if prev_id:
+            kwargs["previous_interaction_id"] = prev_id
+
+        interaction, active_model = self._create_with_fallback(
+            model=self.settings.reasoning_model,
+            fallback_model=self.settings.fallback_model,
+            **kwargs,
+        )
+        return {
+            "incident_id": incident.incident_id,
+            "model": active_model,
+            "interaction_id": getattr(interaction, "id", None),
+            "answer": interaction.output_text or "No response generated.",
+        }
